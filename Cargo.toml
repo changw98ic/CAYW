@@ -22,6 +22,7 @@ members = [
     "crates/cayw-sources",
     "crates/cayw-cells",
     "crates/cayw-requests",
+    "crates/cayw-trace-debug",
 ]
 
 [workspace.package]
