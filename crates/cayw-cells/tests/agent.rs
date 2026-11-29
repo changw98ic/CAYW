@@ -1,6 +1,6 @@
 mod support;
 use async_trait::async_trait;
-use cayw_agent::{Agent, AgentTool};
+use cayw_agent::{Agent, AgentEvent, AgentTool};
 use cayw_ai::{
     AssistantEvent, AssistantMessage, AssistantStream, CancellationToken, Content, Message, Model,
     ModelRequest, Provider, StopReason, ToolCall, ToolDefinition,
@@ -310,6 +310,24 @@ async fn default_wait_passes_the_old_deadline_and_keeps_explicit_wakeups() {
             assert_eq!(field["maximum"], field["default"]);
         }
         agent.set_tools(vec![tool]).unwrap();
+        if wake == "permission" {
+            let manager = manager.clone();
+            agent.subscribe(move |event, _| {
+                let manager = manager.clone();
+                async move {
+                    if let AgentEvent::ToolExecutionEnd { call, result, .. } = event
+                        && call.id == "call-0"
+                    {
+                        let page: CellPage =
+                            serde_json::from_value(result.structured_content.unwrap()).unwrap();
+                        assert!(page.vm_alive);
+                        // Resolve the fixture permission once the Agent sees the wait.
+                        manager.clear_permission_wait(&page.cell_id);
+                    }
+                    Ok(())
+                }
+            });
+        }
         let control = agent.control();
         let wake_manager = manager.clone();
         let wake_host = host.clone();

@@ -435,6 +435,13 @@ pub fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Read a private model catalog without imposing a device-wide catalog size.
+pub fn read_private_config(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_private(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Tighten one explicitly selected configuration file before saving. Only a
 /// regular file owned by the current user with one link is accepted; symlinks,
 /// hard links and files owned by another user are rejected.
@@ -599,6 +606,11 @@ pub fn save_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Re
     if bytes.len() > 1024 * 1024 {
         return Err(invalid("配置文件超过 1 MiB，未修改文件"));
     }
+    save_config_unbounded(path, expected, bytes)
+}
+
+/// Save a private configuration whose reader has no file size limit.
+pub fn save_config_unbounded(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -611,10 +623,7 @@ pub fn save_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Re
 /// Same compare-and-swap as `save_config`, for a caller that already holds the
 /// parent `init.lock`. A second lock on that file from this process would wait forever.
 pub fn save_config_locked(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() > 1024 * 1024 {
-        return Err(invalid("配置文件超过 1 MiB，未修改文件"));
-    }
-    let current = match read_private(path, 1024 * 1024) {
+    let current = match read_private_config(path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),

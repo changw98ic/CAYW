@@ -153,10 +153,12 @@ pub struct GatewayLimits {
 
 impl Default for GatewayLimits {
     fn default() -> Self {
+        let max_in_flight = Semaphore::MAX_PERMITS;
         Self {
-            max_in_flight: 32,
-            max_prompt_in_flight: 8,
-            max_pending_requests: 64,
+            max_in_flight,
+            // Leave one connection slot for cancellation and status requests.
+            max_prompt_in_flight: max_in_flight - 1,
+            max_pending_requests: max_in_flight,
             max_request_bytes: MAX_REQUEST_BYTES,
             queue_timeout: Duration::from_secs(2),
             body_timeout: Duration::from_secs(10),
@@ -176,7 +178,7 @@ impl GatewayLimits {
         let durations = [self.queue_timeout, self.body_timeout, self.request_timeout];
         if self.max_in_flight < 2
             || self.max_prompt_in_flight >= self.max_in_flight
-            || counts.iter().any(|&n| n == 0 || n > 4096)
+            || counts.iter().any(|&n| n == 0 || n > Semaphore::MAX_PERMITS)
             || !(MIN_REQUEST_BYTES..=MAX_REQUEST_LIMIT).contains(&self.max_request_bytes)
             || durations
                 .iter()

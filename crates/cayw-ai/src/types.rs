@@ -245,6 +245,9 @@ pub struct AssistantMessage {
     pub provider_metadata: BTreeMap<String, Value>,
     pub stop_reason: StopReason,
     pub error_message: Option<String>,
+    /// Delay suggested after a confirmed temporary refusal, or the delay of a pending re-admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
     pub timestamp: u64,
     pub duration_ms: Option<u64>,
 }
@@ -263,6 +266,7 @@ impl AssistantMessage {
             provider_metadata: BTreeMap::new(),
             stop_reason: StopReason::Pending,
             error_message: None,
+            retry_after_ms: None,
             timestamp: timestamp_ms(),
             duration_ms: None,
         }

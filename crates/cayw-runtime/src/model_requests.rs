@@ -14,7 +14,7 @@
 use crate::{Inner, Runtime, RuntimeError, execution::RunContext};
 use cayw_ai::{
     AssistantEvent, AssistantMessage, AssistantStream, CancellationToken, ModelRequest, Provider,
-    StopReason, Usage, UsageStatus,
+    ProviderCapacity, StopReason, Usage, UsageStatus,
 };
 use cayw_core::{AttemptLease, CoreEvent, EventRecord, SessionStore};
 use futures::{StreamExt, stream::BoxStream};
@@ -26,6 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 const KIND: &str = "model_request";
@@ -1501,6 +1502,7 @@ fn observation(event: &AssistantEvent) -> Option<ModelUsageObservation> {
             provider_metadata: BTreeMap::new(),
             stop_reason: StopReason::Pending,
             error_message: None,
+            retry_after_ms: None,
             timestamp: 0,
             duration_ms: None,
         };
@@ -1542,13 +1544,13 @@ fn message_observation(event: &str, message: &AssistantMessage) -> ModelUsageObs
 
 pub(crate) struct AccountedProvider {
     context: Arc<RunContext>,
-    turn: AtomicU64,
+    turn: Arc<AtomicU64>,
 }
 impl AccountedProvider {
     pub(crate) fn new(context: Arc<RunContext>) -> Self {
         Self {
             context,
-            turn: AtomicU64::new(0),
+            turn: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1569,13 +1571,10 @@ struct RequestGuard {
 }
 
 impl RequestGuard {
-    async fn reserve(
-        context: Arc<RunContext>,
-        request: &mut ModelRequest,
-        id: String,
-        turn: u64,
+    async fn lock_budget(
+        context: &RunContext,
         cancel: &CancellationToken,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, RuntimeError> {
         context.check(&context.cancel)?;
         if context.cancel.is_cancelled() || cancel.is_cancelled() {
             return Err(RuntimeError::Cancelled);
@@ -1606,7 +1605,7 @@ impl RequestGuard {
         {
             return Err(RuntimeError::Cancelled);
         }
-        Self::reserve_with_permit(context, request, id, turn, permit)
+        Ok(permit)
     }
 
     #[cfg(test)]
@@ -1621,10 +1620,10 @@ impl RequestGuard {
         let permit = budget_lock
             .try_lock_owned()
             .map_err(|_| RuntimeError::Busy)?;
-        Self::reserve_with_permit(context, request, id, turn, permit)
+        Self::reserve(context, request, id, turn, permit)
     }
 
-    fn reserve_with_permit(
+    fn reserve(
         context: Arc<RunContext>,
         request: &mut ModelRequest,
         id: String,
@@ -1960,28 +1959,128 @@ impl Drop for RequestGuard {
 }
 
 fn error_message(message: &AssistantMessage, reason: &'static str) -> AssistantEvent {
-    AssistantEvent::Error {
-        message: message.clone().failure(StopReason::Error, reason),
-    }
+    let mut message = message.clone().failure(StopReason::Error, reason);
+    message.retry_after_ms = None;
+    AssistantEvent::Error { message }
 }
 impl Provider for AccountedProvider {
-    fn stream(&self, mut request: ModelRequest, cancel: CancellationToken) -> AssistantStream {
-        let id = uuid::Uuid::new_v4().to_string();
+    fn stream(&self, request: ModelRequest, cancel: CancellationToken) -> AssistantStream {
         let turn = self.turn.fetch_add(1, Ordering::AcqRel) + 1;
         let context = self.context.clone();
-        let stream:BoxStream<'static,AssistantEvent>=async_stream::stream! {
-            let mut partial = AssistantMessage::new(&request.model);
-            let mut activity = match crate::scheduler::Activity::model(&context, &cancel).await {
-                Ok(activity) => activity,
-                Err(error) => {
-                    let _ = context.record_error(error);
-                    yield error_message(&partial, "model request has no scheduler admission");
+        let capacity = context.selection.provider.capacity();
+        if request.model.provider != "magpie" {
+            return accounted_request(context, request, cancel, turn, capacity, None);
+        }
+        // An SDK may supply its own adapter without a shared route. Its retry
+        // still uses the same admission path for this model round.
+        let capacity = capacity.unwrap_or_default();
+        let turn_counter = self.turn.clone();
+        async_stream::stream! {
+            let mut first = accounted_request(context.clone(), request.clone(), cancel.clone(), turn, Some(capacity.clone()), None);
+            while let Some(event) = first.next().await {
+                if let AssistantEvent::Error { message } = &event
+                    && message.stop_reason == StopReason::Error
+                    && message.retry_after_ms.is_some()
+                {
+                    // The first request is closed and recorded. Keep the same
+                    // input for one re-admission; RFC 9110 §9.2.2 advises against
+                    // automatically retrying a failed automatic retry.
+                    drop(first);
+                    let turn = turn_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut retry = accounted_request(context, request, cancel, turn, Some(capacity), message.error_message.clone());
+                    while let Some(event) = retry.next().await {
+                        yield event;
+                    }
                     return;
                 }
+                yield event;
+            }
+        }.boxed()
+    }
+}
+
+pub(crate) fn model_retry_at(message: &AssistantMessage) -> Option<tokio::time::Instant> {
+    if message.stop_reason != StopReason::Error
+        || !message.content.is_empty()
+        || message.usage_status != UsageStatus::Unknown
+    {
+        return None;
+    }
+    tokio::time::Instant::now().checked_add(Duration::from_millis(message.retry_after_ms?))
+}
+
+fn accounted_request(
+    context: Arc<RunContext>,
+    mut request: ModelRequest,
+    cancel: CancellationToken,
+    turn: u64,
+    capacity: Option<Arc<ProviderCapacity>>,
+    wait_reason: Option<String>,
+) -> AssistantStream {
+    let id = uuid::Uuid::new_v4().to_string();
+    let stream:BoxStream<'static,AssistantEvent>=async_stream::stream! {
+            let mut partial = AssistantMessage::new(&request.model);
+            let mut waiting_shown = false;
+            let (mut activity, mut admission, reservation) = loop {
+                if let Some(capacity) = &capacity
+                    && let Some(until) = capacity.blocked_until()
+                {
+                    if let Err(error) = context.activity.park_model_wait(&context) {
+                        let _ = context.record_error(error);
+                        yield error_message(&partial, "model wait could not update scheduler activity");
+                        return;
+                    }
+                    if !waiting_shown {
+                        let mut waiting = AssistantMessage::new(&request.model);
+                        waiting.retry_after_ms = until
+                            .checked_duration_since(tokio::time::Instant::now())
+                            .and_then(|delay| u64::try_from(delay.as_millis()).ok());
+                        waiting.error_message = Some(wait_reason.clone().unwrap_or_else(|| "Waiting for model request capacity".into()));
+                        yield AssistantEvent::Snapshot { message: waiting };
+                        waiting_shown = true;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {},
+                        _ = context.cancel.cancelled() => {},
+                        _ = capacity.wait_ready() => continue,
+                    }
+                    yield AssistantEvent::Error {
+                        message: partial.failure(StopReason::Aborted, "model request cancelled while waiting for capacity"),
+                    };
+                    return;
+                }
+                let mut activity = match crate::scheduler::Activity::model(&context, &cancel).await {
+                    Ok(activity) => activity,
+                    Err(error) => {
+                        let _ = context.record_error(error);
+                        yield error_message(&partial, "model request has no scheduler admission");
+                        return;
+                    }
+                };
+                let permit = match RequestGuard::lock_budget(&context, &cancel).await {
+                    Ok(permit) => permit,
+                    Err(error) => break (activity, None, Err(error)),
+                };
+                let admission = capacity.as_ref().and_then(|capacity| capacity.try_start());
+                if capacity.is_some() && admission.is_none() {
+                    // The route changed while this task waited for its workspace
+                    // slot or budget lock. Neither should be held during the wait.
+                    drop(permit);
+                    if let Err(error) = activity.finish() {
+                        let _ = context.record_error(error);
+                        yield error_message(&partial, "model wait could not update scheduler activity");
+                        return;
+                    }
+                    continue;
+                }
+                let reservation = RequestGuard::reserve(context.clone(), &mut request, id, turn, permit);
+                break (activity, admission, reservation);
             };
-            let mut guard = match RequestGuard::reserve(context.clone(), &mut request, id, turn, &cancel).await {
+            let mut guard = match reservation {
                 Ok(guard) => guard,
                 Err(error) => {
+                    drop(admission);
                     if !matches!(error, RuntimeError::Budget(_) | RuntimeError::Cancelled | RuntimeError::InvalidInput(_)) {
                         context.model_recording_failed();
                     }
@@ -2002,6 +2101,7 @@ impl Provider for AccountedProvider {
             // commit time. A per-request cancellation observed before the
             // marker is equally provably undispatched.
             if cancel.is_cancelled() {
+                drop(admission);
                 if guard.release_cancelled_before_dispatch().is_err() {
                     context.model_recording_failed();
                     yield AssistantEvent::Error {message:partial.failure(StopReason::Aborted,"model request cancelled before dispatch admission; its unused reservation could not be released")};
@@ -2011,6 +2111,7 @@ impl Provider for AccountedProvider {
                 return;
             }
             if let Err(error) = guard.start() {
+                drop(admission);
                 if matches!(error,RuntimeError::Cancelled) {
                     if guard.release_cancelled_before_dispatch().is_err() {
                         context.model_recording_failed();
@@ -2032,14 +2133,33 @@ impl Provider for AccountedProvider {
             // usage is charged once from the bounded reservation.
             let provider_cancel=cancel.child_token();
             let _cancel_on_drop=provider_cancel.clone().drop_guard();
-            let mut upstream=context.selection.provider.stream(request.clone(),provider_cancel.clone());
-            while let Some(event)=upstream.next().await {
+            let mut upstream=context.selection.provider.stream(request,provider_cancel.clone());
+            let mut received_output = false;
+            while let Some(mut event)=upstream.next().await {
+                let mut retry_at = None;
+                if let AssistantEvent::Error { message } = &mut event {
+                    if !received_output && admission.is_some() {
+                        retry_at = model_retry_at(message);
+                    }
+                    if retry_at.is_none() {
+                        message.retry_after_ms = None;
+                    }
+                }
+                received_output |= !matches!(event, AssistantEvent::Start { .. });
                 if event.apply_to(&mut partial).is_err() {
                     provider_cancel.cancel();
                     drop(upstream);
+                    drop(admission);
                     let _ = guard.finish(ModelRequestTerminal::Failed, None);
                     yield error_message(&partial, "provider event does not match its content block");
                     return;
+                }
+                // Share the refusal before recording the terminal can release
+                // the budget lock for another request on the same route.
+                if let Some(retry_at) = retry_at
+                    && let Some(admission) = &admission
+                {
+                    admission.defer_until(retry_at);
                 }
                 // Invalid usage is still recorded as invalid metadata; it never
                 // aborts the response. Settlement then treats usage as unknown.
@@ -2048,6 +2168,7 @@ impl Provider for AccountedProvider {
                     let _ = guard.finish(ModelRequestTerminal::RecordingFailed,None);
                     provider_cancel.cancel();
                     drop(upstream);
+                    drop(admission);
                     yield error_message(&partial,"model event recording failed; unknown usage is charged once");
                     return;
                 }
@@ -2061,16 +2182,23 @@ impl Provider for AccountedProvider {
                         let _ = guard.finish(ModelRequestTerminal::RecordingFailed,None);
                         provider_cancel.cancel();
                         drop(upstream);
+                        drop(admission);
                         yield error_message(&partial,"model terminal recording failed; unknown usage is charged once");
                         return;
                     }
                     drop(upstream);
+                    let cancelled = context.cancel.is_cancelled() || cancel.is_cancelled();
+                    if successful && !cancelled && let Some(admission) = &mut admission {
+                        admission.confirm();
+                    }
+                    drop(admission);
                     if let Err(error) = activity.finish() {
                         let _ = context.record_error(error);
                         yield error_message(&partial,"model completion could not update scheduler activity");
                         return;
                     }
                     if context.cancel.is_cancelled() || cancel.is_cancelled() {
+                        partial.retry_after_ms = None;
                         yield AssistantEvent::Error {message:partial.failure(StopReason::Aborted,"model request cancelled; unknown usage is charged once")};
                     } else {
                         yield event;
@@ -2079,11 +2207,12 @@ impl Provider for AccountedProvider {
                 }
                 yield event;
             }
+            drop(upstream);
+            drop(admission);
             if guard.finish(ModelRequestTerminal::MissingTerminal,None).is_err() {context.model_recording_failed();}
             yield error_message(&partial,"model stream ended without a terminal; unknown usage is charged once");
         }.boxed();
-        stream
-    }
+    stream
 }
 
 #[cfg(test)]
@@ -3056,17 +3185,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_refusal_during_budget_wait_prevents_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, context, request) = context(temp.path());
+        let capacity = Arc::new(ProviderCapacity::default());
+        let in_flight = capacity.try_start().unwrap();
+        let budget_lock = context.inner.budget_lock(&context.lease.session_id);
+        let budget_hold = budget_lock.lock().await;
+        let cancel = CancellationToken::new();
+        let mut stream = accounted_request(
+            context.clone(),
+            request,
+            cancel.clone(),
+            1,
+            Some(capacity.clone()),
+            None,
+        );
+        let mut next = stream.next();
+        assert!(futures::poll!(&mut next).is_pending());
+
+        // A different request can report a refusal while this one waits for
+        // the budget lock. Keep the recovery request open while releasing it.
+        in_flight.defer_until(tokio::time::Instant::now());
+        let _probe = capacity.try_start().unwrap();
+        drop(budget_hold);
+        assert!(matches!(
+            next.await,
+            Some(AssistantEvent::Snapshot { message }) if message.stop_reason == StopReason::Pending
+        ));
+        assert!(!runtime.task(&context.task.id).unwrap().holds_slot);
+        assert!(
+            runtime
+                .model_requests(&context.lease.session_id)
+                .unwrap()
+                .requests
+                .is_empty()
+        );
+        cancel.cancel();
+        assert!(matches!(
+            stream.next().await,
+            Some(AssistantEvent::Error { message }) if message.stop_reason == StopReason::Aborted
+        ));
+    }
+
+    #[tokio::test]
     async fn retained_error_stream_has_a_recorded_terminal_before_yield() {
         let temp = tempfile::tempdir().unwrap();
         let (runtime, context, request) = context(temp.path());
         let connection = rusqlite::Connection::open(temp.path().join("session.db")).unwrap();
         connection.execute_batch("CREATE TRIGGER model_start_fixture BEFORE INSERT ON core_events WHEN json_extract(NEW.record,'$.event.type')='host' AND json_extract(NEW.record,'$.event.kind')='model_request' AND json_extract(NEW.record,'$.event.data.record')='started' BEGIN SELECT RAISE(ABORT,'start recording fixture'); END;").unwrap();
-        let provider = AccountedProvider::new(context.clone());
-        let mut stream = provider.stream(request, CancellationToken::new());
+        let capacity = Arc::new(ProviderCapacity::default());
+        capacity
+            .try_start()
+            .unwrap()
+            .defer_until(tokio::time::Instant::now());
+        let mut stream = accounted_request(
+            context.clone(),
+            request,
+            CancellationToken::new(),
+            1,
+            Some(capacity.clone()),
+            None,
+        );
         assert!(matches!(
             stream.next().await,
-            Some(AssistantEvent::Error { .. })
+            Some(AssistantEvent::Error { message }) if message.retry_after_ms.is_none()
         ));
+        assert!(capacity.try_start().is_some());
         let ledger = runtime.model_requests(&context.lease.session_id).unwrap();
         assert_eq!(
             ledger.requests[0].terminal,

@@ -41,6 +41,8 @@ pub(crate) struct RunContext {
     pub(crate) cells_manager: Mutex<Option<std::sync::Weak<CellManager>>>,
     persistence_error: Mutex<Option<String>>,
     pub(crate) model_recording_error: Mutex<Option<String>>,
+    /// This task was dispatched for a WorkItem, not submitted directly in this workspace.
+    pub(crate) is_dispatched_work: bool,
     /// A user task on a main-session Runtime that already has a workspace router.
     /// A dispatched worker and a Runtime without a router stay false.
     pub(crate) routed_user_turn: bool,
@@ -79,6 +81,7 @@ impl RunContext {
             cells_manager: Mutex::new(None),
             persistence_error: Mutex::new(None),
             model_recording_error: Mutex::new(None),
+            is_dispatched_work: false,
             routed_user_turn: false,
             work_listed: AtomicBool::new(false),
             created_work_ids: Mutex::new(BTreeSet::new()),
@@ -1361,6 +1364,7 @@ async fn run_worker(
         cells_manager: Mutex::new(None),
         persistence_error: Mutex::new(None),
         model_recording_error: Mutex::new(None),
+        is_dispatched_work: task.work_id.is_some() && task.dispatch_key.is_some(),
         routed_user_turn,
         work_listed: AtomicBool::new(false),
         created_work_ids: Mutex::new(BTreeSet::new()),

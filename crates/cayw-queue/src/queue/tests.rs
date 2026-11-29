@@ -470,6 +470,28 @@ fn complete(queue: &Queue, lease: &TaskLease) {
 }
 
 #[test]
+fn removing_admission_limits_preserves_queued_tasks_and_accepts_more() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("queue.sqlite");
+    let queue = open_queue(&path, 4, 64, 8);
+    let original = enqueue(&queue, "original", TaskPriority::Normal, 64);
+    drop(queue);
+
+    let unlimited = QueuePolicy::UNLIMITED;
+    let queue = open_queue(&path, unlimited, unlimited, 8);
+    assert_eq!(queue.get(&original.id).unwrap(), original);
+    for index in 0..64 {
+        enqueue(
+            &queue,
+            &format!("new-{index}"),
+            TaskPriority::Normal,
+            unlimited,
+        );
+    }
+    assert_eq!(queue.snapshot(100).unwrap().len(), 65);
+}
+
+#[test]
 fn priority_serializes_snake_case_and_defaults_to_normal() {
     assert_eq!(TaskPriority::default(), TaskPriority::Normal);
     assert!(TaskPriority::Low < TaskPriority::Normal);

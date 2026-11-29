@@ -20,27 +20,27 @@ async-trait.workspace = true
 async-stream.workspace = true
 base64 = "0.22.1"
 cayw-ai.workspace = true
-cayw-agent = { path = "../cayw-agent", version = "0.1.0" }
-cayw-artifacts = { path = "../cayw-artifacts", version = "0.1.0" }
-cayw-core = { path = "../cayw-core", version = "0.1.0" }
-cayw-cells = { path = "../cayw-cells", version = "0.1.0" }
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
-cayw-content = { path = "../cayw-content", version = "0.1.0", default-features = false }
-cayw-context = { path = "../cayw-context", version = "0.1.0" }
-cayw-bridge = { path = "../cayw-bridge", version = "0.1.0" }
-cayw-host = { path = "../cayw-host", version = "0.1.0" }
-cayw-ipc = { path = "../cayw-ipc", version = "0.1.0" }
-cayw-providers = { path = "../cayw-providers", version = "0.1.0" }
-cayw-queue = { path = "../cayw-queue", version = "0.1.0" }
-cayw-plannotator = { path = "../cayw-plannotator", version = "0.1.0" }
-cayw-requests = { path = "../cayw-requests", version = "0.1.0" }
-cayw-run-inspector = { path = "../cayw-run-inspector", version = "0.1.0" }
-cayw-sources = { path = "../cayw-sources", version = "0.1.0" }
+cayw-agent = { path = "../cayw-agent", version = "0.1.1" }
+cayw-artifacts = { path = "../cayw-artifacts", version = "0.1.1" }
+cayw-core = { path = "../cayw-core", version = "0.1.1" }
+cayw-cells = { path = "../cayw-cells", version = "0.1.1" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
+cayw-content = { path = "../cayw-content", version = "0.1.1", default-features = false }
+cayw-context = { path = "../cayw-context", version = "0.1.1" }
+cayw-bridge = { path = "../cayw-bridge", version = "0.1.1" }
+cayw-host = { path = "../cayw-host", version = "0.1.1" }
+cayw-ipc = { path = "../cayw-ipc", version = "0.1.1" }
+cayw-providers = { path = "../cayw-providers", version = "0.1.1" }
+cayw-queue = { path = "../cayw-queue", version = "0.1.1" }
+cayw-plannotator = { path = "../cayw-plannotator", version = "0.1.1" }
+cayw-requests = { path = "../cayw-requests", version = "0.1.1" }
+cayw-run-inspector = { path = "../cayw-run-inspector", version = "0.1.1" }
+cayw-sources = { path = "../cayw-sources", version = "0.1.1" }
 cayw-web-access.workspace = true
 cayw-vision.workspace = true
-cayw-plugins = { path = "../cayw-plugins", version = "0.1.0", default-features = false, optional = true }
+cayw-plugins = { path = "../cayw-plugins", version = "0.1.1", default-features = false, optional = true }
 cayw-pi-compat = { workspace = true, optional = true }
-cayw-remote = { path = "../cayw-remote", version = "0.1.0", optional = true }
+cayw-remote = { path = "../cayw-remote", version = "0.1.1", optional = true }
 futures.workspace = true
 libc = "0.2"
 reqwest.workspace = true
@@ -56,8 +56,8 @@ uuid = { version = "=1.27.0", features = ["v4"] }
 
 [dev-dependencies]
 libc = "0.2"
-cayw-queue = { path = "../cayw-queue", version = "0.1.0", features = ["test-support"] }
-cayw-pi-compat = { path = "../cayw-pi-compat", version = "0.1.0" }
+cayw-queue = { path = "../cayw-queue", version = "0.1.1", features = ["test-support"] }
+cayw-pi-compat = { path = "../cayw-pi-compat", version = "0.1.1" }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 

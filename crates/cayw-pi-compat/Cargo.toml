@@ -9,8 +9,8 @@ repository.workspace = true
 
 [dependencies]
 cayw-ai.workspace = true
-cayw-bridge = { path = "../cayw-bridge", version = "0.1.0" }
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
+cayw-bridge = { path = "../cayw-bridge", version = "0.1.1" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
 cayw-plugins.workspace = true
 async-trait.workspace = true
 serde.workspace = true

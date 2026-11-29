@@ -265,6 +265,9 @@ esac
         cargo = shim / 'cargo'
         cargo.write_text('#!' + sys.executable + '\n' + '''import json, os, pathlib, sys
 args = sys.argv[1:]
+if args[0] == 'metadata':
+    print(json.dumps({'packages': [{'name': 'cayw-runtime', 'version': '9.8.7'}]}))
+    sys.exit(0)
 with open(os.environ['CARGO_FIXTURE_LOG'], 'a') as stream:
     stream.write(json.dumps(args) + "\\n")
 out = pathlib.Path(args[args.index('--target-dir') + 1]) / args[args.index('--target') + 1] / 'release'
@@ -304,7 +307,9 @@ for i, arg in enumerate(args):
                              str((self.root / 'relative target with spaces').resolve()))
         for program in PROGRAMS:
             self.assertTrue(os.access(self.output / 'bin' / program, os.X_OK))
-        self.assertEqual(json.loads((self.output / 'BUILD.json').read_text())['runtime_features'], ['plugins'])
+        build = json.loads((self.output / 'BUILD.json').read_text())
+        self.assertEqual(build['runtime_features'], ['plugins'])
+        self.assertEqual(build['version'], '9.8.7')
         checked = subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'],
                                  cwd=self.output, capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)

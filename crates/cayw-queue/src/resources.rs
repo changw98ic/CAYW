@@ -11,13 +11,16 @@ pub struct ResourcePolicy {
 impl Default for ResourcePolicy {
     fn default() -> Self {
         Self {
-            max_declared_memory_bytes: 1024 * 1024 * 1024,
+            max_declared_memory_bytes: Self::UNLIMITED,
         }
     }
 }
 impl ResourcePolicy {
+    /// No policy limit below the range of the durable memory counters.
+    pub const UNLIMITED: u64 = i64::MAX as u64;
+
     pub fn validate(&self) -> Result<(), QueueError> {
-        if self.max_declared_memory_bytes == 0 || self.max_declared_memory_bytes > i64::MAX as u64 {
+        if !(1..=Self::UNLIMITED).contains(&self.max_declared_memory_bytes) {
             return Err(QueueError::InvalidInput(
                 "resource declared memory limit must be between 1 and i64::MAX bytes".into(),
             ));

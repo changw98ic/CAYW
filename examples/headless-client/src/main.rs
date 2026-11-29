@@ -247,20 +247,32 @@ async fn prompt(execute: &Api, observe: &Api, options: &Options) -> Result<()> {
     )?;
     execution?;
     if terminal.state != TaskState::Completed {
-        return Err(Failure {
-            code: "task_not_completed".into(),
-            message: format!(
-                "original task ended as {:?}; inspect task and audit records",
-                terminal.state
-            ),
-            outcome_unknown: matches!(
-                terminal.state,
-                TaskState::OutcomeUnknown | TaskState::Draining
-            ),
-        });
+        return Err(task_not_completed(
+            terminal.state,
+            terminal.error.as_deref(),
+        ));
     }
     Ok(())
 }
+fn task_not_completed(state: TaskState, reason: Option<&str>) -> Failure {
+    let outcome_unknown = matches!(state, TaskState::OutcomeUnknown | TaskState::Draining);
+    let mut message = format!("original task ended as {state:?}");
+    if let Some(reason) = reason {
+        message.push_str(": ");
+        message.push_str(reason);
+    }
+    if state == TaskState::Failed {
+        message.push_str(". Review the recorded task and tool results. To continue, send a new prompt in the same session describing the remaining work; do not resubmit completed operations. A new prompt can consume model quota.");
+    } else {
+        message.push_str("; inspect task and audit records");
+    }
+    Failure {
+        code: "task_not_completed".into(),
+        message,
+        outcome_unknown,
+    }
+}
+
 async fn cancel_task(api: &Api, task_id: &str) -> Result<bool> {
     let observed = api.task(task_id).await?;
     api.cancel(&observed.cancel_target()).await
@@ -302,6 +314,30 @@ mod tests {
         let client = cayw_ipc::ClientError::from(cayw_ipc::RpcError::from(error));
         let failure = Failure::from(client);
         (failure.code, failure.outcome_unknown)
+    }
+
+    #[test]
+    fn known_task_failure_shows_cause_and_manual_continuation() {
+        let failure = task_not_completed(
+            TaskState::Failed,
+            Some("Response id changed during streaming"),
+        );
+        assert_eq!(failure.code, "task_not_completed");
+        assert!(!failure.outcome_unknown);
+        assert!(
+            failure
+                .message
+                .contains("Response id changed during streaming")
+        );
+        assert!(failure.message.contains("same session"));
+        assert!(failure.message.contains("can consume model quota"));
+    }
+
+    #[test]
+    fn unknown_task_outcome_does_not_suggest_continuation() {
+        let failure = task_not_completed(TaskState::OutcomeUnknown, None);
+        assert!(failure.outcome_unknown);
+        assert!(!failure.message.contains("To continue"));
     }
 
     #[test]

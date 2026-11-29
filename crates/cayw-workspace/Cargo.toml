@@ -13,7 +13,7 @@ fault-injection = []
 
 [dependencies]
 cayw-ai.workspace = true
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
 serde.workspace = true

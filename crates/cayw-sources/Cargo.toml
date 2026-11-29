@@ -10,9 +10,9 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 cayw-ai.workspace = true
-cayw-bridge = { path = "../cayw-bridge", version = "0.1.0" }
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
-cayw-workspace = { path = "../cayw-workspace", version = "0.1.0" }
+cayw-bridge = { path = "../cayw-bridge", version = "0.1.1" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
+cayw-workspace = { path = "../cayw-workspace", version = "0.1.1" }
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true

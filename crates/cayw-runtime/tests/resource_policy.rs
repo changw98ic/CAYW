@@ -3,14 +3,14 @@ use cayw_runtime::{ResourcePolicy, TaskResources};
 use serde_json::json;
 
 #[test]
-fn policy_uses_a_positive_signed_storage_range_and_one_gib_default() {
+fn default_policy_allows_the_full_signed_storage_range() {
     let default = ResourcePolicy::default();
-    assert_eq!(default.max_declared_memory_bytes, 1024 * 1024 * 1024);
-    default.validate().unwrap();
-    ResourcePolicy {
-        max_declared_memory_bytes: i64::MAX as u64,
+    assert_eq!(default.max_declared_memory_bytes, i64::MAX as u64);
+    TaskResources {
+        declared_memory_bytes: i64::MAX as u64,
+        ..Default::default()
     }
-    .validate()
+    .validate(&default)
     .unwrap();
     for limit in [0, i64::MAX as u64 + 1, u64::MAX] {
         assert!(matches!(

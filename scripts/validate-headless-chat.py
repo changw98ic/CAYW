@@ -26,7 +26,10 @@ import threading
 import time
 
 WATCHDOG = 60
+IPC_VERSION = 2  # cayw_ipc::PROTOCOL_VERSION
 ROUTE = 'group/auto-deepseek-v4-1-flash'
+# Runtime context_maintenance.rs sends this instruction on background summary requests.
+SUMMARY_PROMPT_PREFIX = 'Summarize this completed conversation segment or tool exchange in the same language as the source.'
 FIRST = 'CASE:round1 Read source.txt, copy its complete contents to round1.txt, and report the observed nonce.'
 SECOND = 'CASE:round2 Continue from the previous observed fact. Read round1.txt and write round2.txt with continued: prepended. Report that same nonce.'
 
@@ -148,19 +151,26 @@ class Fixture:
                     require(request['stream'] is True, 'not a streaming request')
                     require(request['stream_options']['include_usage'] is True,
                             'usage was not requested')
+                    messages = request['messages']
+                    last_user = max(index for index, message in enumerate(messages)
+                                    if message['role'] == 'user')
+                    system = messages[0]
+                    if (len(messages) == 2 and system['role'] == 'system'
+                            and system['content'].startswith(SUMMARY_PROMPT_PREFIX)
+                            and not request.get('tools')):
+                        case = 'summary'
+                    else:
+                        text = json.dumps(messages[last_user]['content'])
+                        match = re.search(r'CASE:([a-z0-9-]+)', text)
+                        case = match[1] if match is not None else None
                     with owner.lock:
                         number = len(owner.requests) + 1
                         entry = {'number': number, 'path': self.path, 'request': request,
-                                 'source': 'offline synthetic HTTP fixture'}
+                                 'case': case, 'source': 'offline synthetic HTTP fixture'}
                         owner.requests.append(entry)
                         save(owner.directory / ('request-%03d.json' % number), entry)
-                    last_user = max(index for index, message in enumerate(request['messages'])
-                                    if message['role'] == 'user')
-                    text = json.dumps(request['messages'][last_user]['content'])
-                    match = re.search(r'CASE:([a-z0-9-]+)', text)
-                    require(match is not None, 'unrecognized fixture input')
-                    case = match[1]
-                    tools = [message for message in request['messages'][last_user + 1:]
+                    require(case is not None, 'unrecognized fixture input')
+                    tools = [message for message in messages[last_user + 1:]
                              if message['role'] == 'tool']
                     identity = 'offline-response-%03d' % number
                     model = 'offline-served-deepseek-fixture'
@@ -178,7 +188,8 @@ class Fixture:
                             self.write_chunk(b': heartbeat\n\n')
                         self.write_chunk(b'')
                         return
-                    if not tools:
+                    fragments = []
+                    if not tools and case not in ('after-cancel', 'summary'):
                         if case == 'round1':
                             script = "local r=cayw.call('fs.read',{path='source.txt'}); cayw.call('fs.write',{path='round1.txt',content=r.content}); return r"
                         elif case == 'round2':
@@ -211,7 +222,12 @@ class Fixture:
                         response += owner.chunk(identity, model, {}, 'tool_calls')
                     else:
                         encoded = json.dumps(tools)
-                        if case in ('round1', 'round2'):
+                        if case == 'summary':
+                            answer = 'Summary of the completed synthetic tool exchange.'
+                        elif case == 'after-cancel':
+                            require(not tools, 'new prompt after cancellation invoked a tool')
+                            answer = 'continued after cancellation'
+                        elif case in ('round1', 'round2'):
                             nonce = re.search(r'nonce-[0-9a-f]{16}', encoded)
                             require(nonce is not None, 'tool output did not contain the actual file fact')
                             word = 'step1 observed ' if case == 'round1' else 'step2 continued '
@@ -232,8 +248,8 @@ class Fixture:
                         output.write(response)
                     save(owner.directory / ('response-%03d.transport.json' % number), {
                         'source': 'offline synthetic HTTP fixture',
-                        'tool_argument_deltas': len(fragments) if not tools else 0,
-                        'tool_argument_delta_bytes': 23 if not tools else None,
+                        'tool_argument_deltas': len(fragments),
+                        'tool_argument_delta_bytes': 23 if fragments else None,
                         'tcp_write_bytes': 37,
                         'tcp_write_count': (len(response) + 36) // 37,
                         'response_bytes': len(response),
@@ -278,8 +294,7 @@ class Fixture:
 
     def count(self, case):
         with self.lock:
-            return sum('CASE:' + case in json.dumps(row['request']['messages'])
-                       for row in self.requests)
+            return sum(row['case'] == case for row in self.requests)
 
     def close(self):
         self.server.shutdown()
@@ -349,7 +364,7 @@ class RawIpc:
         finally:
             self.responses.put(None)
 
-    def send(self, method, params, version=1):
+    def send(self, method, params, version=IPC_VERSION):
         self.number += 1
         frame = {'version': version, 'id': str(self.number), 'method': method, 'params': params}
         raw = json.dumps(frame).encode() + b'\n'
@@ -362,11 +377,12 @@ class RawIpc:
             raise
         return frame['id']
 
-    def call(self, method, params, version=1):
+    def call(self, method, params, version=IPC_VERSION):
         identity = self.send(method, params, version)
         response = self.responses.get(timeout=WATCHDOG)
         require(response is not None, 'IPC connection ended before response')
         require(response['id'] == identity, 'IPC response lost its request identity')
+        require(response['version'] == IPC_VERSION, 'IPC response used the wrong frame version')
         return response
 
     def close(self):
@@ -719,6 +735,7 @@ class Scenario:
 
     def cancel_tool(self):
         identity = self.create('cancel original Device process')
+        original_requests = self.fixture.count('tool-cancel')
         prompt = self.launch('prompt', '--session', identity, '--text', 'CASE:tool-cancel Run the fixed hold profile and wait.')
         approval = self.pending(identity)
         parent = prompt.child.pid if self.mode == 'sdk' else self.server.child.pid
@@ -746,39 +763,58 @@ class Scenario:
         require(len(terminals) == 1 and terminals[0]['cursor'] > cleanup[0]['cursor'],
                 'task terminal preceded confirmed cleanup')
         view = self.get(identity)
-        require(view['state'] == 'needs_reconciliation', 'unknown session was silently unfrozen')
-        previous = self.fixture.count('tool-cancel')
-        repeated = self.launch('prompt', '--session', identity,
-                               '--text', 'Do not replay the uncertain operation.')
-        repeated.finish(expected=1)
-        rejected = json.loads((self.directory / (repeated.name + '.stderr.log')).read_text())
-        require(rejected.get('code') == 'needs_reconciliation_outcome_unknown'
-                and rejected.get('session_id') == identity
-                and rejected.get('outcome_unknown') is True,
-                'rejected prompt lost the original unknown outcome')
-        require(self.fixture.count('tool-cancel') == previous and len(self.tasks(identity)) == 1,
-                'unknown task was replayed')
+        require(view['state'] == 'idle' and view['attempt'] is None,
+                'confirmed cleanup did not release the session')
+        unknown = view['unresolved_capabilities']
+        original_key = approval['input']['target']['key']
+        require(len(unknown) == 1 and unknown[0]['key'] == original_key
+                and unknown[0]['name'] == 'test.run' and unknown[0]['task_id'] == task['id']
+                and unknown[0]['lease']['attempt_id'] == before['attempt_id']
+                and unknown[0]['outcome']['type'] == 'outcome_unknown',
+                'session lost the original unknown capability')
+
+        follow_up_requests = self.fixture.count('after-cancel')
+        rows = self.call('prompt', '--session', identity,
+                         '--text', 'CASE:after-cancel Reply with a short confirmation without using tools.')
+        finished = next(row for row in rows if row['type'] == 'prompt_finished')
+        follow_up = finished['task']
+        tasks = {row['id']: row for row in self.tasks(identity)}
+        require(len(tasks) == 2 and tasks[task['id']] == task
+                and follow_up['id'] != task['id'] and follow_up['state'] == 'completed'
+                and tasks[follow_up['id']] == follow_up,
+                'new prompt replaced the original unknown task or failed to finish')
+        after = self.get(identity)
+        require(after['unresolved_capabilities'] == unknown,
+                'new prompt changed the unknown capability record')
+        started = [row['event']['call'] for row in self.events(identity)
+                   if row['event']['type'] == 'capability_started']
+        require(len(started) == 1 and started[0]['key'] == original_key
+                and self.fixture.count('tool-cancel') == original_requests + 1
+                and self.fixture.count('after-cancel') == follow_up_requests + 1,
+                'cancelled prompt or capability was replayed')
         save(self.directory / 'tool-cancel-result.json', {
             'session': identity, 'original_processes': original,
             'requested_at': requested_at, 'ack': cancelled, 'cleanup': cleanup[0],
             'task': task, 'terminal': terminals[0], 'remaining_original_processes': [],
             'process_identity_precision': 'OS pid/parent/start-time to seconds; Device microsecond identity checks are separately covered by Rust tests',
             'session_view': view, 'exit_code': code,
-            'rejected_repeat_error': rejected,
+            'follow_up_task': follow_up, 'session_after_follow_up': after,
         })
 
     def ipc_boundaries(self, identity):
         checks = []
-        for label, method, params, version in [
-            ('unauthenticated_session_read', 'session.get', {'session_id': identity}, 1),
-            ('wrong_token', 'hello', {'token': 'wrong-fixture-token'}, 1),
-            ('unknown_version', 'hello', {'token': self.token}, 2),
+        for label, method, params, version, error_code in [
+            ('unauthenticated_session_read', 'session.get', {'session_id': identity},
+             IPC_VERSION, 'handshake_required'),
+            ('wrong_token', 'hello', {'token': 'wrong-fixture-token'}, IPC_VERSION, 'unauthorized'),
+            ('unknown_version', 'hello', {'token': self.token}, IPC_VERSION + 1, 'unsupported_version'),
         ]:
             peer = RawIpc(self.address, self.directory, 'ipc-boundary-' + label)
             try:
                 response = peer.call(method, params, version)
-                require('error' in response and 'result' not in response,
-                        'invalid IPC handshake exposed data')
+                require('error' in response and 'result' not in response
+                        and response['error']['code'] == error_code,
+                        'invalid IPC handshake returned the wrong error: ' + label)
                 checks.append({'check': label, 'response': response,
                                'connection_id': peer.connection_id, 'frames': peer.frames_path.name})
             finally:
@@ -955,6 +991,7 @@ def main():
             scenario.close()
         fixture.close()
         report['synthetic_model_requests'] = len(fixture.requests)
+        report['synthetic_summary_requests'] = fixture.count('summary')
         report['finished_at'] = datetime.now(timezone.utc).isoformat()
         save(args.out / 'summary.json', report)
         print(json.dumps(report, ensure_ascii=False, indent=2))

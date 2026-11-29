@@ -47,7 +47,9 @@ cayw conf --workspace /你的项目
 
 `cayw conf` 是本地产品唯一的首次模型配置命令。没有 `cayw configure` 兼容入口。它把 `configured` 方案写入设备上的私有 `<CAYW_HOME>/models.json`（权限 0600），把设备默认设为这个方案，并把当前工作区的选用设为它。各工作区的选用写在自己的 `model-selection.json`，里面只有方案名。没有这份文件时跟随设备默认，读取时不补写。`cayw models use` 只改当前工作区的选用，不改设备默认。新建工作区跟随设备默认；已有工作区保留自己的选用。
 
-模型字段包括服务、API、模型名称、端点、版本、输出上限、可选 `context_window`、可选 tokenizer 标识和可选 `api_key`。`context_window` 是 1 到 10000000 的模型 token 数。不填时字段保持空缺，不补上默认值。`cayw conf` 会询问上下文窗口，建议值是 128000，也会询问可留空的 tokenizer。新建方案时密钥可以留空，表示服务不需要认证。编辑已有方案时，同一服务地址下留空会保留原密钥；删除必须明确选择清除。更换服务或端点时必须填写新密钥或明确清除，旧密钥不会自动转移。填写后，密钥以明文保存在普通本地文件中。CAYW 不使用 Keychain、加密或 OAuth。没有模型时，启动不创建 `models.json`。
+模型方案指定服务、API、模型名称、端点和版本。`context_window` 可以设为 1 到 1,500,000 token。省略时 CAYW 按 256,000 token 估算，`cayw conf` 也使用这个默认值。`max_output_tokens` 留空时，由模型服务决定单次输出的上限。Messages 接口要求填写正整数。tokenizer 标识可留空。
+
+新建方案时密钥可以留空，表示服务不需要认证。编辑已有方案时，同一服务地址下留空会保留原密钥；删除必须明确选择清除。更换服务或端点时必须填写新密钥或明确清除，旧密钥不会自动转移。填写后，密钥以明文保存在普通本地文件中。CAYW 不使用 Keychain、加密或 OAuth。没有模型时，启动不创建 `models.json`。
 
 模型方案示例：
 
@@ -58,7 +60,6 @@ cayw conf --workspace /你的项目
   "id": "local-model",
   "base_url": "http://127.0.0.1:8000/v1",
   "api_version": "v1",
-  "max_output_tokens": 4096,
   "api_key": "optional-plain-text-key"
 }
 ```

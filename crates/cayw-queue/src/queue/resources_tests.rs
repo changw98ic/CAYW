@@ -83,6 +83,34 @@ fn usage(queue: &Queue, bytes: u64, tasks: usize) {
 }
 
 #[test]
+fn removing_the_memory_limit_preserves_existing_tasks_and_admits_larger_declarations() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("queue.sqlite");
+    let old_limit = 1 << 30;
+    let old_queue = open(&path, old_limit);
+    let original = enqueue(&old_queue, "original", old_limit, TaskPriority::Normal);
+    drop(old_queue);
+
+    let resources = ResourcePolicy::default();
+    let requested = QueuePolicy::new(3, 8, 2, &resources).unwrap();
+    assert_eq!(adopt_policy(&path, requested).unwrap(), Some(()));
+    let queue = open(&path, resources.max_declared_memory_bytes);
+    assert_eq!(queue.get(&original.id).unwrap(), original);
+    let larger = enqueue(&queue, "larger", 2 * old_limit, TaskPriority::Normal);
+    for task in [&original, &larger] {
+        let lease = queue.claim(&task.id).unwrap();
+        assert!(queue.admit(&lease, 3).unwrap());
+    }
+    assert_eq!(
+        queue
+            .resource_usage()
+            .unwrap()
+            .reserved_declared_memory_bytes,
+        3 * old_limit
+    );
+}
+
+#[test]
 fn resources_share_one_durable_total_and_small_tasks_cannot_bypass_the_head() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("queue.sqlite");

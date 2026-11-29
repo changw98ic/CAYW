@@ -1,5 +1,8 @@
 //! Model-independent messages and streaming providers for the CAYW agent core.
 
+use std::sync::Arc;
+
+mod capacity;
 #[cfg(feature = "fault-injection")]
 pub mod faults;
 pub mod json;
@@ -8,6 +11,7 @@ mod transcript;
 mod types;
 mod validation;
 
+pub use capacity::{ProviderAdmission, ProviderCapacity};
 pub use tokio_util::sync::CancellationToken;
 pub use transcript::*;
 pub use types::*;
@@ -32,4 +36,9 @@ pub fn interrupted_tool_text(text: &str, outcome_unknown: bool) -> String {
 /// Dropping the stream must drop its in-flight request; providers must honor cancellation.
 pub trait Provider: Send + Sync {
     fn stream(&self, request: ModelRequest, cancel: CancellationToken) -> AssistantStream;
+
+    /// Hosts can acquire admission before recording a request as dispatched.
+    fn capacity(&self) -> Option<Arc<ProviderCapacity>> {
+        None
+    }
 }

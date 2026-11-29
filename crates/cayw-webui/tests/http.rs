@@ -54,7 +54,7 @@ async fn startup_rejects_budgets_that_could_starve_control_requests() {
             ..Default::default()
         },
         GatewayLimits {
-            max_prompt_in_flight: 32,
+            max_prompt_in_flight: GatewayLimits::default().max_in_flight,
             ..Default::default()
         },
         GatewayLimits {

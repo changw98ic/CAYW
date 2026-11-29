@@ -17,8 +17,8 @@ axum.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 cayw-ai.workspace = true
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
-cayw-host = { path = "../cayw-host", version = "0.1.0" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
+cayw-host = { path = "../cayw-host", version = "0.1.1" }
 cayw-codeintel = { workspace = true }
 html5gum.workspace = true
 libc = "0.2"

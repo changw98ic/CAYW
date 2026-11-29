@@ -12,8 +12,8 @@ fault-injection = ["cayw-ai/fault-injection"]
 
 [dependencies]
 cayw-ai.workspace = true
-cayw-agent = { path = "../cayw-agent", version = "0.1.0" }
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
+cayw-agent = { path = "../cayw-agent", version = "0.1.1" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
 async-trait.workspace = true
 base64 = "=0.22.1"
 fs2 = "=0.4.3"

@@ -544,12 +544,26 @@ impl SessionView {
         }
     }
 
-    fn project_stream(&mut self) {
-        self.streaming_text = (self.cursor >= self.snapshot_cursor
+    fn live_message(&self) -> Option<&Value> {
+        if self.cursor >= self.snapshot_cursor
             && self.active_attempt.is_some()
-            && self.active_attempt == self.stream_replay.attempt)
-            .then(|| self.stream_replay.message.as_ref().map(message_text))
-            .flatten();
+            && self.active_attempt == self.stream_replay.attempt
+        {
+            self.stream_replay.message.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn project_stream(&mut self) {
+        self.streaming_text = self.live_message().map(message_text);
+    }
+
+    pub(crate) fn waiting_for_model_capacity(&self) -> bool {
+        self.live_message().is_some_and(|message| {
+            message["stop_reason"] == "pending"
+                && (message["retry_after_ms"].is_u64() || message["error_message"].is_string())
+        })
     }
 
     fn event(&mut self, event: &Value, project: bool) -> Result<(), String> {

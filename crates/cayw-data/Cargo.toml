@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 cayw-ai.workspace = true
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
 serde.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true

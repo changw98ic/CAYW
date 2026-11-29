@@ -8,9 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-cayw-agent = { path = "../cayw-agent", version = "0.1.0" }
+cayw-agent = { path = "../cayw-agent", version = "0.1.1" }
 cayw-ai.workspace = true
-cayw-core = { path = "../cayw-core", version = "0.1.0" }
+cayw-core = { path = "../cayw-core", version = "0.1.1" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

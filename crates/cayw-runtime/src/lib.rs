@@ -232,8 +232,8 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            max_concurrent_runs: 4,
-            max_queued_runs: 64,
+            max_concurrent_runs: cayw_queue::QueuePolicy::UNLIMITED,
+            max_queued_runs: cayw_queue::QueuePolicy::UNLIMITED,
             fairness_after_dispatches: 8,
             resources: ResourcePolicy::default(),
             content: None,
@@ -521,6 +521,19 @@ fn recovery_outcome(outcome: &recovery_points::SnapshotOutcome) -> serde_json::V
     }
 }
 
+fn validate_model_context_window(model: &Model) -> Result<(), RuntimeError> {
+    if model
+        .context_window
+        .is_some_and(|window| !(1..=cayw_context::MAX_CONTEXT_WINDOW).contains(&window))
+    {
+        return Err(RuntimeError::InvalidInput(format!(
+            "model context window must be 1..={}",
+            cayw_context::MAX_CONTEXT_WINDOW
+        )));
+    }
+    Ok(())
+}
+
 impl Runtime {
     /// Opens existing sessions and tasks without reclaiming or replaying work.
     /// Queued tasks require `resume`; running tasks require explicit `recover`.
@@ -532,12 +545,16 @@ impl Runtime {
         config: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let mut config = config;
+        if config.max_concurrent_runs == cayw_queue::QueuePolicy::UNLIMITED {
+            config.max_concurrent_runs = config.max_queued_runs;
+        }
         config.validate()?;
         if model.provider.trim().is_empty() || model.id.trim().is_empty() {
             return Err(RuntimeError::InvalidInput(
                 "model and provider must be explicit".into(),
             ));
         }
+        validate_model_context_window(&model)?;
         if model.max_output_tokens == Some(0) {
             return Err(RuntimeError::InvalidInput(
                 "model output token limit must be positive".into(),
@@ -2114,6 +2131,7 @@ impl Runtime {
     /// Trusted host selection for future task attempts. Running attempts retain
     /// their exact provider/model snapshot, including accounting and output limits.
     pub fn select_model(&self, selection: ConfiguredProvider) -> Result<(), RuntimeError> {
+        validate_model_context_window(&selection.model)?;
         if selection.model.provider.trim().is_empty()
             || selection.model.id.trim().is_empty()
             || selection.model.max_output_tokens == Some(0)

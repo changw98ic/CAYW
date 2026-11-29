@@ -10,11 +10,11 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 cayw-ai.workspace = true
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
-cayw-core = { path = "../cayw-core", version = "0.1.0" }
-cayw-host = { path = "../cayw-host", version = "0.1.0" }
-cayw-ipc = { path = "../cayw-ipc", version = "0.1.0" }
-cayw-runtime = { path = "../cayw-runtime", version = "0.1.0", default-features = false }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
+cayw-core = { path = "../cayw-core", version = "0.1.1" }
+cayw-host = { path = "../cayw-host", version = "0.1.1" }
+cayw-ipc = { path = "../cayw-ipc", version = "0.1.1" }
+cayw-runtime = { path = "../cayw-runtime", version = "0.1.1", default-features = false }
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

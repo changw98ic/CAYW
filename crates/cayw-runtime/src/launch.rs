@@ -254,12 +254,13 @@ impl HeadlessConfig {
         }
         config.host.web_access = self.web_access;
         config.host.vision = self.vision;
-        if let Some(value) = self.scheduler.max_concurrent_runs {
-            config.max_concurrent_runs = value;
-        }
         if let Some(value) = self.scheduler.max_accepted_tasks {
             config.max_queued_runs = value;
         }
+        config.max_concurrent_runs = self
+            .scheduler
+            .max_concurrent_runs
+            .unwrap_or(config.max_queued_runs);
         if let Some(value) = self.scheduler.fairness_after_dispatches {
             config.fairness_after_dispatches = value;
         }

@@ -382,6 +382,9 @@ pub struct QueuePolicy {
     pub max_declared_memory_bytes: u64,
 }
 impl QueuePolicy {
+    /// No policy limit below the range of the durable task counters.
+    pub const UNLIMITED: usize = i64::MAX as usize;
+
     pub fn new(
         concurrency: usize,
         capacity: usize,
@@ -457,23 +460,33 @@ pub fn read_policy(path: &Path) -> Result<Option<QueuePolicy>, QueueError> {
 
 /// Re-reads under the host Runtime's exclusive policy lock. Another opener that
 /// already wrote the requested policy wins; otherwise the change requires a
-/// settled database. The host owns the lock; this operation does not.
+/// settled database unless it only removes admission limits. The host owns
+/// the lock; this operation does not.
 pub fn adopt_policy(path: &Path, requested: QueuePolicy) -> Result<Option<()>, QueueError> {
     let mut db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.pragma_update(None, "synchronous", "FULL")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if query_policy(&tx)? == Some(requested) {
+    let stored = query_policy(&tx)?;
+    if stored == Some(requested) {
         tx.commit()?;
         return Ok(None);
     }
+    let removing_limits = stored.is_some_and(|stored| {
+        let unlimited = QueuePolicy::UNLIMITED as u64;
+        (requested.concurrency == stored.concurrency || requested.concurrency == unlimited)
+            && (requested.capacity == stored.capacity || requested.capacity == unlimited)
+            && requested.fairness_after == stored.fairness_after
+            && (requested.max_declared_memory_bytes == stored.max_declared_memory_bytes
+                || requested.max_declared_memory_bytes == ResourcePolicy::UNLIMITED)
+    });
     let live: i64 = tx.query_row(
         "SELECT count(*) FROM runtime_tasks
          WHERE holds_slot=1 OR state IN ('queued','running','waiting_approval','draining')",
         [],
         |row| row.get(0),
     )?;
-    if live != 0 {
+    if live != 0 && !removing_limits {
         return Err(QueueError::InvalidInput(
             "queue and resource policy can change only when no task is live; settle or recover live tasks first".into(),
         ));
@@ -636,11 +649,8 @@ impl Queue {
         }
         if !has_resource_policy {
             // Adopt the trusted policy once, before it becomes shared authority.
-            tx.execute_batch("ALTER TABLE runtime_queue_config ADD COLUMN max_declared_memory_bytes INTEGER NOT NULL DEFAULT 1073741824 CHECK(max_declared_memory_bytes>0);")?;
-            tx.execute(
-                "UPDATE runtime_queue_config SET max_declared_memory_bytes=?1 WHERE singleton=1",
-                [counter_sql(resources.max_declared_memory_bytes)?],
-            )?;
+            let declared_max = counter_sql(resources.max_declared_memory_bytes)?;
+            tx.execute_batch(&format!("ALTER TABLE runtime_queue_config ADD COLUMN max_declared_memory_bytes INTEGER NOT NULL DEFAULT {declared_max} CHECK(max_declared_memory_bytes>0);"))?;
         }
         let work_columns: Vec<bool> = {
             let mut statement = tx.prepare(

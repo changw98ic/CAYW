@@ -1,6 +1,6 @@
 use cayw_runtime::{
     HeadlessConfig, ProviderConfig,
-    local_cli::{LocalPaths, save_config},
+    local_cli::{LocalPaths, save_config_unbounded},
 };
 use serde_json::{Value, json};
 use std::{
@@ -70,12 +70,12 @@ fn configure_with(
     terminal: bool,
 ) -> Result<bool> {
     let original = match File::open(path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > 1024 * 1024 {
-                return Err("配置文件超过 1 MiB，未修改文件".into());
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err("显式配置必须是普通文件，未修改文件".into());
             }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
             Some(bytes)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -115,7 +115,7 @@ fn configure_with(
     if original.is_some() {
         cayw_runtime::local_cli::tighten_explicit_config(path)?;
     }
-    save_config(path, original.as_deref(), &bytes)?;
+    save_config_unbounded(path, original.as_deref(), &bytes)?;
     writeln!(output, "模型配置已保存：{}", path.display())?;
     writeln!(
         output,
@@ -220,34 +220,43 @@ fn read_model(
         return Ok(None);
     };
     let api_key = (!api_key.is_empty()).then_some(api_key);
+    let (limit_prompt, limit_default) = if api == "messages" {
+        ("单次输出 token 上限（Messages 接口必填）：", None)
+    } else {
+        ("单次输出 token 上限（留空则 CAYW 不设上限）：", Some(""))
+    };
     let max_output_tokens = loop {
-        let Some(value) = answer(input, output, "单次输出 token 上限 [4096]：", Some("4096"))?
-        else {
+        let Some(value) = answer(input, output, limit_prompt, limit_default)? else {
             return Ok(None);
         };
+        if value.is_empty() {
+            break None;
+        }
         if let Ok(limit) = value.parse::<u64>()
             && limit > 0
         {
-            break limit;
+            break Some(limit);
         }
         writeln!(output, "请输入大于 0 的整数。")?;
     };
+    let default_window = cayw_context::DEFAULT_CONTEXT_WINDOW.to_string();
+    let max_window = cayw_context::MAX_CONTEXT_WINDOW;
     let context_window = loop {
         let Some(value) = answer(
             input,
             output,
-            "上下文窗口 token 数 [128000]：",
-            Some("128000"),
+            &format!("上下文窗口 token 数 [{default_window}]："),
+            Some(&default_window),
         )?
         else {
             return Ok(None);
         };
         if let Ok(limit) = value.parse::<u64>()
-            && (1..=10_000_000).contains(&limit)
+            && (1..=max_window).contains(&limit)
         {
             break limit;
         }
-        writeln!(output, "请输入 1 到 10000000 的整数。")?;
+        writeln!(output, "请输入 1 到 {max_window} 的整数。")?;
     };
     let Some(tokenizer) = answer(input, output, "tokenizer 标识（可留空）：", Some(""))?
     else {
@@ -255,9 +264,11 @@ fn read_model(
     };
     let mut model = json!({
         "service":service, "api":api, "base_url":base_url, "id":id,
-        "api_version":version, "api_key":api_key, "max_output_tokens":max_output_tokens,
-        "context_window":context_window
+        "api_version":version, "api_key":api_key, "context_window":context_window
     });
+    if let Some(limit) = max_output_tokens {
+        model["max_output_tokens"] = json!(limit);
+    }
     if !tokenizer.is_empty() {
         model["tokenizer"] = json!(tokenizer);
     }
@@ -284,12 +295,6 @@ fn secret_answer(
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     };
-    if value.len() > 4096 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "输入超过 4096 字节，未保存配置",
-        ));
-    }
     Ok(Some(value.trim().to_owned()))
 }
 
@@ -303,14 +308,8 @@ fn answer(
         write!(output, "{prompt}")?;
         output.flush()?;
         let mut value = String::new();
-        if input.take(4097).read_line(&mut value)? == 0 {
+        if input.read_line(&mut value)? == 0 {
             return Ok(None);
-        }
-        if value.len() > 4096 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "输入超过 4096 字节，未保存配置",
-            ));
         }
         let value = value.trim();
         if !value.is_empty() {
@@ -338,4 +337,53 @@ fn confirm(input: &mut impl BufRead, output: &mut impl Write, prompt: &str) -> i
 
 fn shell_path(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_output_limit_stays_unset() {
+        let mut input = "4\n\n\nopencode-go/glm-5.3\n\n\n\n\n".as_bytes();
+        let model = read_model(&mut input, &mut Vec::new(), false)
+            .unwrap()
+            .unwrap();
+        assert!(model.public_view().get("max_output_tokens").is_none());
+        assert!(
+            serde_json::to_value(&model)
+                .unwrap()
+                .get("max_output_tokens")
+                .is_none()
+        );
+        let model = model.build().unwrap().model;
+        assert_eq!(model.max_output_tokens, None);
+        assert_eq!(model.context_window, Some(256_000));
+    }
+
+    #[test]
+    fn configuration_accepts_the_maximum_window_and_long_credentials() {
+        let key = "a".repeat(4097);
+        let input = format!("4\n\n\nmodel\n{key}\n\n1500001\n1500000\n\n");
+        let mut output = Vec::new();
+        let model = read_model(&mut input.as_bytes(), &mut output, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("请输入 1 到 1500000")
+        );
+        assert!(model.has_api_key());
+        assert_eq!(model.build().unwrap().model.context_window, Some(1_500_000));
+    }
+
+    #[test]
+    fn messages_requires_a_value_and_keeps_the_entered_limit() {
+        let mut input = "2\n\n\nclaude-fixture\n\n\n32768\n\n\n".as_bytes();
+        let mut output = Vec::new();
+        let model = read_model(&mut input, &mut output, false).unwrap().unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("此项必填"));
+        assert_eq!(model.build().unwrap().model.max_output_tokens, Some(32_768));
+    }
 }

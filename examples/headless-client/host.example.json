@@ -4,8 +4,7 @@
     "api": "chat_completions",
     "id": "group/auto-deepseek-v4-1-flash",
     "base_url": "http://127.0.0.1:3425/v1",
-    "api_version": "v1",
-    "max_output_tokens": 4096
+    "api_version": "v1"
   },
   "budgets": {
     "max_turns": 8,

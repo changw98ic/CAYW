@@ -869,7 +869,48 @@ impl Provider for HoldMain {
     }
 }
 
+#[tokio::test]
+async fn ordinary_task_cannot_discover_dispatched_work_review_in_a_child_workspace() {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let child_path = root.join("child");
+    let child = open(
+        &child_path,
+        Arc::new(Script(
+            r#"
+local listed = table.find(ALL_TOOLS, 'work.accept.program') ~= nil
+local ok, definition = pcall(toolDefinition, 'work.accept.program')
+return {listed=listed, has_definition=ok and definition ~= nil}
+"#
+            .into(),
+        )),
+        Model::new("fixture", "child"),
+        child_config(&child_path),
+    );
+    let main = open(
+        &root.join("main"),
+        Arc::new(Done),
+        Model::new("fixture", "main"),
+        main_config(&root, vec![]),
+    );
+    child.set_work_owner(Arc::new(MainOwner { main })).unwrap();
+    let session = child.create(None).unwrap().id;
+    let completed = child
+        .prompt(
+            &session,
+            "check the available tools",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let answer = completed.messages.last().unwrap().text();
+    assert!(answer.contains(r#""listed":false"#), "{answer}");
+    assert!(answer.contains(r#""has_definition":false"#), "{answer}");
+}
+
 const CHILD_REVIEW: &str = r#"
+assert(table.find(ALL_TOOLS, 'work.accept.program') ~= nil, 'dispatched work must list the tool')
+assert(toolDefinition('work.accept.program') ~= nil, 'dispatched work must show the definition')
 local wrong_ok, wrong_err = pcall(function()
   cayw.call('work.accept.program', {work_id='other-work', criterion_id='page-exists'})
 end)

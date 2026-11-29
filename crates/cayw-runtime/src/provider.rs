@@ -1,11 +1,18 @@
 //! One explicit model-service configuration for a headless host.
 use crate::RuntimeError;
-use cayw_ai::{Model, Provider, providers::OpenAiProvider};
+use cayw_ai::{
+    AssistantStream, CancellationToken, Model, ModelRequest, Provider, ProviderCapacity,
+    providers::OpenAiProvider,
+};
 use cayw_providers::{AnthropicProvider, GeminiMode, GeminiProvider, ResponsesProvider};
 use reqwest::{Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +43,9 @@ pub struct ProviderConfig {
     id: String,
     base_url: String,
     api_version: String,
-    max_output_tokens: u64,
+    /// No CAYW-imposed per-request output limit when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u64>,
     /// Model context window in tokens. Absent values stay absent; a later
     /// context budget may apply its own conservative default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +64,34 @@ pub struct ConfiguredProvider {
     pub model: Model,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct ModelRoute {
+    base_url: String,
+    credential: Option<[u8; 32]>,
+    model: String,
+}
+
+// Configured providers are built independently by each workspace and can be
+// rebuilt during model selection. Identical routes in this process share the
+// same capacity state for as long as any of their adapters is alive.
+static MODEL_CAPACITY: LazyLock<Mutex<HashMap<ModelRoute, Weak<ProviderCapacity>>>> =
+    LazyLock::new(Mutex::default);
+
+struct QueuedProvider {
+    provider: Arc<dyn Provider>,
+    capacity: Arc<ProviderCapacity>,
+}
+
+impl Provider for QueuedProvider {
+    fn stream(&self, request: ModelRequest, cancel: CancellationToken) -> AssistantStream {
+        self.provider.stream(request, cancel)
+    }
+
+    fn capacity(&self) -> Option<Arc<ProviderCapacity>> {
+        Some(self.capacity.clone())
+    }
+}
+
 fn invalid(reason: &str) -> RuntimeError {
     RuntimeError::InvalidInput(format!("model configuration {reason}"))
 }
@@ -67,6 +104,10 @@ impl ProviderConfig {
     /// host can select a gateway or a local fixture. Adapting the path does not
     /// mark that deployment as verified; see the provider README.
     pub fn validate(&self) -> Result<(), RuntimeError> {
+        self.validated_base_url().map(drop)
+    }
+
+    fn validated_base_url(&self) -> Result<Url, RuntimeError> {
         let expected_version = match (self.service, self.api) {
             (ProviderService::Openai, ProviderApi::ChatCompletions | ProviderApi::Responses) => {
                 "v1"
@@ -91,15 +132,19 @@ impl ProviderConfig {
                 "API version is unsupported for the selected adapter",
             ));
         }
-        if self.max_output_tokens == 0 {
-            return Err(invalid("max_output_tokens must be positive"));
+        if self.max_output_tokens == Some(0) {
+            return Err(invalid("max_output_tokens must be positive when set"));
+        }
+        if self.api == ProviderApi::Messages && self.max_output_tokens.is_none() {
+            return Err(invalid("max_output_tokens is required by the Messages API"));
         }
         if let Some(window) = self.context_window
-            && !(1..=10_000_000).contains(&window)
+            && !(1..=cayw_context::MAX_CONTEXT_WINDOW).contains(&window)
         {
-            return Err(invalid(
-                "context_window must be from 1 to 10000000 tokens when set",
-            ));
+            return Err(invalid(&format!(
+                "context_window must be from 1 to {} tokens when set",
+                cayw_context::MAX_CONTEXT_WINDOW
+            )));
         }
         if let Some(tokenizer) = &self.tokenizer
             && (tokenizer.is_empty()
@@ -144,11 +189,9 @@ impl ProviderConfig {
             }
         }
         if let Some(key) = &self.api_key
-            && (key.trim().is_empty() || key.len() > 4096 || HeaderValue::from_str(key).is_err())
+            && (key.trim().is_empty() || HeaderValue::from_str(key).is_err())
         {
-            return Err(invalid(
-                "api_key must be a nonempty HTTP header value of at most 4096 bytes",
-            ));
+            return Err(invalid("api_key must be a nonempty HTTP header value"));
         }
         let base = Url::parse(&self.base_url).map_err(|_| invalid("base_url is invalid"))?;
         if !matches!(base.scheme(), "http" | "https")
@@ -164,7 +207,7 @@ impl ProviderConfig {
         }
         // The host explicitly selected this deployment. The adapter appends its
         // protocol suffix to the existing base path. Acceptance is not verification.
-        Ok(())
+        Ok(base)
     }
 
     /// The explicit model name selected by the host.
@@ -190,7 +233,7 @@ impl ProviderConfig {
     pub fn context_window_warning(&self, main_session: bool) -> Option<String> {
         match self.context_window {
             None => Some(format!(
-                "提示：模型 `{}` 未配置 context_window，补充前按保守默认窗口运行；建议在 `cayw conf` 中补充真实窗口。",
+                "提示：模型 `{}` 未配置 context_window，补充前按默认窗口运行；建议在 `cayw conf` 中补充真实窗口。",
                 self.id
             )),
             Some(window) if main_session && window < Self::RECOMMENDED_MAIN_SESSION_WINDOW => {
@@ -244,9 +287,11 @@ impl ProviderConfig {
             "id": self.id,
             "base_url": self.base_url,
             "api_version": self.api_version,
-            "max_output_tokens": self.max_output_tokens,
             "authentication": if self.api_key.is_some() { "plain_file" } else { "none" },
         });
+        if let Some(limit) = self.max_output_tokens {
+            view["max_output_tokens"] = json!(limit);
+        }
         if let Some(window) = self.context_window {
             view["context_window"] = json!(window);
         }
@@ -259,8 +304,8 @@ impl ProviderConfig {
     /// Construct a lazy adapter without making a model request. A missing key means
     /// this configured local service explicitly uses no authentication.
     pub fn build(&self) -> Result<ConfiguredProvider, RuntimeError> {
-        self.validate()?;
-        let provider: Arc<dyn Provider> = match self.api {
+        let base_url = self.validated_base_url()?;
+        let mut provider: Arc<dyn Provider> = match self.api {
             ProviderApi::ChatCompletions => {
                 // Keep redirects and automatic retries off. Environment proxy
                 // discovery and TLS certificate verification stay at the reqwest default.
@@ -274,6 +319,15 @@ impl ProviderConfig {
                     None => OpenAiProvider::without_auth(&self.base_url),
                 }
                 .map_err(|_| invalid("cannot construct the selected adapter"))?;
+                let adapter = if self.service == ProviderService::Magpie
+                    && self.id == "opencode-go/glm-5.3"
+                {
+                    // This route uses Zhipu's request fields. Omitting the
+                    // thinking field does not implement ThinkingLevel::Off.
+                    adapter.with_zhipu_chat()
+                } else {
+                    adapter
+                };
                 Arc::new(adapter.with_client(client))
             }
             ProviderApi::Responses => Arc::new(
@@ -311,10 +365,28 @@ impl ProviderConfig {
             ProviderService::Openai => "openai",
             ProviderService::Anthropic => "anthropic",
             ProviderService::Gemini => "gemini",
-            ProviderService::Magpie => "magpie",
+            ProviderService::Magpie => {
+                let route = ModelRoute {
+                    base_url: base_url.as_str().trim_end_matches('/').to_owned(),
+                    credential: self.api_key.as_ref().map(|key| Sha256::digest(key).into()),
+                    model: self.id.clone(),
+                };
+                let mut routes = crate::lock(&MODEL_CAPACITY);
+                routes.retain(|_, gate| gate.strong_count() > 0);
+                let capacity = match routes.get(&route).and_then(Weak::upgrade) {
+                    Some(capacity) => capacity,
+                    None => {
+                        let capacity = Arc::new(ProviderCapacity::default());
+                        routes.insert(route, Arc::downgrade(&capacity));
+                        capacity
+                    }
+                };
+                provider = Arc::new(QueuedProvider { provider, capacity });
+                "magpie"
+            }
         };
         let mut model = Model::new(name, &self.id);
-        model.max_output_tokens = Some(self.max_output_tokens);
+        model.max_output_tokens = self.max_output_tokens;
         model.context_window = self.context_window;
         Ok(ConfiguredProvider { provider, model })
     }
@@ -331,7 +403,7 @@ mod tests {
             id: "example-model".into(),
             base_url: base_url.into(),
             api_version: "v1".into(),
-            max_output_tokens: 4096,
+            max_output_tokens: Some(4096),
             context_window: None,
             tokenizer: None,
             api_key: api_key.map(str::to_owned),
@@ -342,7 +414,7 @@ mod tests {
     fn build_carries_the_configured_context_window_into_the_model() {
         let mut configured = profile("https://api.example/v1", None);
         configured.context_window = Some(65_536);
-        configured.max_output_tokens = 8_192;
+        configured.max_output_tokens = Some(8_192);
         let built = configured.build().unwrap();
         assert_eq!(built.model.context_window, Some(65_536));
         assert_eq!(built.model.max_output_tokens, Some(8_192));

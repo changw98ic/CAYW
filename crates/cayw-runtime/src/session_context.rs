@@ -211,9 +211,9 @@ impl SessionContexts {
             margin,
             output_max,
         } = spec;
-        if output_max == 0 || start_cursor == 0 || end_cursor < start_cursor {
+        if start_cursor == 0 || end_cursor < start_cursor {
             return Err(RuntimeError::InvalidInput(
-                "maintenance reservation needs a positive output bound and cursor range".into(),
+                "maintenance reservation needs a valid cursor range".into(),
             ));
         }
         let derived = self.session_mut(session_id);
@@ -623,14 +623,12 @@ pub(crate) fn effective_input_budget(
     window: Option<u64>,
     output_reserve: u64,
 ) -> Result<cayw_context::InputBudget, RuntimeError> {
-    let margin = cayw_context::DEFAULT_PROTOCOL_MARGIN;
-    match input_budget(window, output_reserve, margin) {
+    match input_budget(window, output_reserve, 0) {
         Ok(budget) => Ok(budget),
         Err(_) if window.is_none() && output_reserve > 0 => {
-            let fallback_window = output_reserve
-                .saturating_add(margin)
-                .saturating_add(cayw_context::CONSERVATIVE_CONTEXT_WINDOW);
-            let mut budget = input_budget(Some(fallback_window), output_reserve, margin)
+            let fallback_window =
+                output_reserve.saturating_add(cayw_context::DEFAULT_CONTEXT_WINDOW);
+            let mut budget = input_budget(Some(fallback_window), output_reserve, 0)
                 .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
             budget.window_was_default = true;
             Ok(budget)
@@ -1719,7 +1717,7 @@ mod tests {
             },
         )
         .unwrap();
-        let prepared = prepare_provider_input(&context, "s", &messages, Some(1_325), 1).unwrap();
+        let prepared = prepare_provider_input(&context, "s", &messages, Some(301), 1).unwrap();
         assert_eq!(messages, before);
         assert_eq!(prepared[0], before[0]);
         assert!(
@@ -1761,7 +1759,7 @@ mod tests {
         let messages = early_tool_history();
         let before = messages.clone();
         let restored = Mutex::new(SessionContexts::new(Some(dir.path().to_path_buf())));
-        let prepared = prepare_provider_input(&restored, "s", &messages, Some(1_325), 1).unwrap();
+        let prepared = prepare_provider_input(&restored, "s", &messages, Some(301), 1).unwrap();
         assert_eq!(messages, before);
         assert!(
             prepared

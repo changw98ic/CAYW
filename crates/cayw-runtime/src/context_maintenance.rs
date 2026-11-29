@@ -7,8 +7,8 @@
 use std::sync::{Arc, Weak};
 
 use cayw_ai::{
-    AssistantEvent, CancellationToken, Message, ModelRequest, Provider, StopReason, UsageStatus,
-    content_text,
+    AssistantEvent, CancellationToken, Message, Model, ModelRequest, Provider, ProviderAdmission,
+    StopReason, UsageStatus, content_text,
 };
 use cayw_context::{
     CompressionJob, CompressionRecord, CursorRange, InputBudget, PendingSummary, SourceUnit,
@@ -164,10 +164,7 @@ fn collect_inspection(
         let selected = crate::lock(&runtime.inner.selection);
         (
             selected.model.context_window,
-            selected
-                .model
-                .max_output_tokens
-                .unwrap_or(cayw_context::DEFAULT_OUTPUT_RESERVE),
+            selected.model.max_output_tokens.unwrap_or_default(),
         )
     };
     let Some(inspection) = inspect_maintenance(
@@ -198,7 +195,7 @@ async fn run_summary_job(
     units_snapshot: Vec<SourceUnit>,
     cancel: CancellationToken,
 ) {
-    let Some((reservation_id, budget_root, provider, mut model)) = reserve_maintenance(
+    let Some((reservation_id, budget_root, dispatch)) = reserve_maintenance(
         &inner,
         &session_id,
         ReservationSpec {
@@ -207,7 +204,7 @@ async fn run_summary_job(
             end_cursor: unit.end_cursor,
             input_bytes,
             margin: budget.margin,
-            output_max: budget.output_reserve,
+            output_max: budget.maintenance_output_estimate(input_bytes),
         },
         &cancel,
         |strong| {
@@ -234,14 +231,12 @@ async fn run_summary_job(
         return;
     };
 
-    model.max_output_tokens = Some(budget.output_reserve);
     let user_prompt = format!(
         "Source range: {session_id}:{}..{}\nKind: {:?}\n\n{}",
         unit.start_cursor, unit.end_cursor, unit.kind, unit.text
     );
     let outcome = consume_maintenance_stream(
-        provider,
-        model,
+        dispatch,
         SUMMARY_SYSTEM_PROMPT,
         &user_prompt,
         cancel.clone(),
@@ -411,7 +406,7 @@ async fn run_compression_job(
         let prompt_bytes = estimate_text(&user_prompt).tokens.max(job.input_bytes);
         let target_covered = job.covered_through;
 
-        let Some((reservation_id, budget_root, provider, mut model)) = reserve_maintenance(
+        let Some((reservation_id, budget_root, dispatch)) = reserve_maintenance(
             &inner,
             &session_id,
             ReservationSpec {
@@ -420,7 +415,7 @@ async fn run_compression_job(
                 end_cursor: target_covered,
                 input_bytes: prompt_bytes,
                 margin: budget.margin,
-                output_max: budget.output_reserve,
+                output_max: budget.maintenance_output_estimate(prompt_bytes),
             },
             &cancel,
             |strong| {
@@ -435,10 +430,8 @@ async fn run_compression_job(
             return;
         };
 
-        model.max_output_tokens = Some(budget.output_reserve);
         let outcome = consume_maintenance_stream(
-            provider,
-            model,
+            dispatch,
             COMPRESSION_SYSTEM_PROMPT,
             &user_prompt,
             cancel.clone(),
@@ -525,29 +518,50 @@ async fn run_compression_job(
     }
 }
 
+pub(crate) struct MaintenanceDispatch {
+    provider: Arc<dyn Provider>,
+    pub(crate) model: Model,
+    admission: Option<ProviderAdmission>,
+}
+
 pub(crate) async fn reserve_maintenance(
     inner: &Weak<Inner>,
     session_id: &str,
     spec: ReservationSpec,
     cancel: &CancellationToken,
     still_needed: impl FnOnce(&Inner) -> bool,
-) -> Option<(u64, String, Arc<dyn Provider>, cayw_ai::Model)> {
-    let strong = inner.upgrade()?;
-    if cancel.is_cancelled() {
-        return None;
-    }
-    let budget_root = match crate::model_requests::lineage_root(&strong.store, session_id) {
-        Ok(root) => root,
-        Err(error) => {
-            crate::lock(&strong.context).record_error(session_id, error.to_string());
-            return None;
-        }
+) -> Option<(u64, String, MaintenanceDispatch)> {
+    let selected = {
+        let strong = inner.upgrade()?;
+        crate::lock(&strong.selection).clone()
     };
-    let lock = strong.budget_lock(&budget_root);
-    let _guard = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return None,
-        guard = lock.lock() => guard,
+    let capacity = selected.provider.capacity();
+    let (strong, budget_root, _guard, admission) = loop {
+        if let Some(capacity) = &capacity {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = capacity.wait_ready() => {},
+            }
+        }
+        let strong = inner.upgrade()?;
+        let budget_root = match crate::model_requests::lineage_root(&strong.store, session_id) {
+            Ok(root) => root,
+            Err(error) => {
+                crate::lock(&strong.context).record_error(session_id, error.to_string());
+                return None;
+            }
+        };
+        let lock = strong.budget_lock(&budget_root);
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            guard = lock.lock_owned() => guard,
+        };
+        let admission = capacity.as_ref().and_then(|capacity| capacity.try_start());
+        if capacity.is_none() || admission.is_some() {
+            break (strong, budget_root, guard, admission);
+        }
     };
     if cancel.is_cancelled() || !still_needed(&strong) {
         return None;
@@ -562,11 +576,12 @@ pub(crate) async fn reserve_maintenance(
         }
         id
     };
-    let (provider, model) = {
-        let selected = crate::lock(&strong.selection);
-        (selected.provider.clone(), selected.model.clone())
+    let dispatch = MaintenanceDispatch {
+        provider: selected.provider,
+        model: selected.model,
+        admission,
     };
-    Some((reservation_id, budget_root, provider, model))
+    Some((reservation_id, budget_root, dispatch))
 }
 
 pub(crate) async fn settle_reservation(
@@ -603,12 +618,16 @@ pub(crate) async fn settle_reservation(
 }
 
 pub(crate) async fn consume_maintenance_stream(
-    provider: Arc<dyn Provider>,
-    model: cayw_ai::Model,
+    dispatch: MaintenanceDispatch,
     system_prompt: &str,
     user_prompt: &str,
     cancel: CancellationToken,
 ) -> MaintenanceStreamOutcome {
+    let MaintenanceDispatch {
+        provider,
+        model,
+        mut admission,
+    } = dispatch;
     let options = cayw_ai::StreamOptions {
         max_tokens: model.max_output_tokens,
         ..Default::default()
@@ -622,24 +641,45 @@ pub(crate) async fn consume_maintenance_stream(
         options,
     };
     let mut stream = provider.stream(request, cancel.clone());
-    let mut terminal_message = None;
-    loop {
+    let mut received_output = false;
+    let (terminal_message, successful) = loop {
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             item = stream.next() => item,
         };
         let Some(event) = next else {
-            break;
+            break (None, false);
         };
         match event {
-            AssistantEvent::Done { message } | AssistantEvent::Error { message } => {
-                terminal_message = Some(message);
-                break;
+            AssistantEvent::Done { message } => {
+                let successful = matches!(
+                    message.stop_reason,
+                    StopReason::Stop | StopReason::Length | StopReason::ToolUse
+                );
+                break (Some(message), successful);
             }
-            _ => {}
+            AssistantEvent::Error { message } => {
+                if !received_output
+                    && let Some(admission) = &admission
+                    && let Some(retry_at) = crate::model_requests::model_retry_at(&message)
+                {
+                    admission.defer_until(retry_at);
+                }
+                break (Some(message), false);
+            }
+            AssistantEvent::Start { .. } => {}
+            _ => received_output = true,
         }
+    };
+    drop(stream);
+    if successful
+        && !cancel.is_cancelled()
+        && let Some(admission) = &mut admission
+    {
+        admission.confirm();
     }
+    drop(admission);
     let Some(message) = terminal_message else {
         return MaintenanceStreamOutcome::Failed {
             confirmed_tokens: None,

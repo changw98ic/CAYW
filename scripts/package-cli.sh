@@ -25,6 +25,13 @@ trap 'rm -rf "$stage"' 0
 mkdir "$stage/bin"
 python3 scripts/generate-third-party-notices.py --root "$root" --output "$stage/THIRD-PARTY-NOTICES"
 [ -s "$stage/THIRD-PARTY-NOTICES" ] || { echo 'third-party notices are empty' >&2; exit 1; }
+version=$(cargo metadata --locked --offline --no-deps --format-version 1 | python3 -c '
+import json
+import sys
+
+packages = json.load(sys.stdin)["packages"]
+print(next(package["version"] for package in packages if package["name"] == "cayw-runtime"))
+')
 cargo build --release --locked --target "$target" --target-dir "$target_dir" -p cayw-runtime --bin cayw --no-default-features --features plugins
 cargo build --release --locked --target "$target" --target-dir "$target_dir" -p cayw-tui --bin cayw-tui -p cayw-webui --bin cayw-webui
 cargo build --release --locked --target "$target" --target-dir "$target_dir" --manifest-path examples/headless-client/Cargo.toml --bin cayw-client
@@ -41,7 +48,7 @@ cp third-party/pi-MIT.txt "$stage/third-party/pi-MIT.txt"
     echo 'tracked source changed during packaging; refusing to label this bundle' >&2
     exit 1
 }
-printf '{"source_commit":"%s","target":"aarch64-apple-darwin","runtime_features":["plugins"],"version":"0.1.0"}\n' "$revision" > "$stage/BUILD.json"
+printf '{"source_commit":"%s","target":"%s","runtime_features":["plugins"],"version":"%s"}\n' "$revision" "$target" "$version" > "$stage/BUILD.json"
 (cd "$stage" && shasum -a 256 bin/cayw bin/cayw-client bin/cayw-tui bin/cayw-webui install.sh BUILD.json LICENSE THIRD-PARTY-NOTICES third-party/CDLA-Permissive-2.0.txt third-party/pi-MIT.txt > SHA256SUMS)
 for program in cayw cayw-client cayw-tui cayw-webui; do "$stage/bin/$program" --help >/dev/null; done
 mv "$stage" "$output"

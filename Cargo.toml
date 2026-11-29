@@ -39,26 +39,26 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/changw98ic/CAYW"
 
 [workspace.dependencies]
-cayw-ai = { path = "crates/cayw-ai", version = "0.1.0" }
-cayw-agent-types = { path = "crates/cayw-agent-types", version = "0.1.0" }
-cayw-codeintel = { path = "crates/cayw-codeintel", version = "0.1.0" }
-cayw-context = { path = "crates/cayw-context", version = "0.1.0" }
-cayw-run-inspector = { path = "crates/cayw-run-inspector", version = "0.1.0" }
-cayw-panel = { path = "crates/cayw-panel", version = "0.1.0" }
-cayw-plannotator = { path = "crates/cayw-plannotator", version = "0.1.0" }
-cayw-artifacts = { path = "crates/cayw-artifacts", version = "0.1.0" }
-cayw-output-filter = { path = "crates/cayw-output-filter", version = "0.1.0" }
-cayw-plugins = { path = "crates/cayw-plugins", version = "0.1.0" }
-cayw-web-access = { path = "crates/cayw-web-access", version = "0.1.0" }
-cayw-vision = { path = "crates/cayw-vision", version = "0.1.0" }
-cayw-pi-compat = { path = "crates/cayw-pi-compat", version = "0.1.0" }
+cayw-ai = { path = "crates/cayw-ai", version = "0.1.1" }
+cayw-agent-types = { path = "crates/cayw-agent-types", version = "0.1.1" }
+cayw-codeintel = { path = "crates/cayw-codeintel", version = "0.1.1" }
+cayw-context = { path = "crates/cayw-context", version = "0.1.1" }
+cayw-run-inspector = { path = "crates/cayw-run-inspector", version = "0.1.1" }
+cayw-panel = { path = "crates/cayw-panel", version = "0.1.1" }
+cayw-plannotator = { path = "crates/cayw-plannotator", version = "0.1.1" }
+cayw-artifacts = { path = "crates/cayw-artifacts", version = "0.1.1" }
+cayw-output-filter = { path = "crates/cayw-output-filter", version = "0.1.1" }
+cayw-plugins = { path = "crates/cayw-plugins", version = "0.1.1" }
+cayw-web-access = { path = "crates/cayw-web-access", version = "0.1.1" }
+cayw-vision = { path = "crates/cayw-vision", version = "0.1.1" }
+cayw-pi-compat = { path = "crates/cayw-pi-compat", version = "0.1.1" }
 async-trait = "0.1"
 async-stream = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }

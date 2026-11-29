@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cayw-agent-types",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-agent-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cayw-ai",
  "serde",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-artifacts"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cayw-ai",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-cells"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cayw-ai",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-codeintel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-codemode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cayw-agent",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-content"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cap-fs-ext 3.4.6",
  "cap-std 3.4.6",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-context"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cayw-agent-types",
  "cayw-ai",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-data"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-device"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "sha2",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-output-filter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-plannotator"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-queue"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "cayw-ai",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-requests"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cayw-ai",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-run-inspector"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cayw-agent",
  "cayw-ai",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-sources"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cayw-ai",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-vision"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "cayw-ai",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-web-access"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cayw-ai",
  "html5gum",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "cayw-workspace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "cap-fs-ext 4.0.3",

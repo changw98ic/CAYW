@@ -110,7 +110,7 @@ pub(crate) fn main_session_relays(name: &str) -> bool {
 pub(crate) fn child_review_definition() -> ToolDefinition {
     ToolDefinition {
         name: ACCEPT_PROGRAM.into(),
-        description: "Run one fixed program check for the WorkItem this task was dispatched for, in this workspace, and record the observed result. The result is the file check, not caller text. A failed check stays in this result and does not start another task.".into(),
+        description: "Record the outcome of one predefined file check for the WorkItem this task was dispatched for. Checks can test whether a path exists or a file contains or exactly matches text. This tool does not run commands or test suites. A failed check is recorded without starting another task.".into(),
         parameters: json!({"type":"object","additionalProperties":false,"required":["work_id","criterion_id"],"properties":{
             "work_id":id(256),"criterion_id":id(256)
         }}),

@@ -25,8 +25,8 @@ use std::{
 use cayw_agent::AgentEvent;
 use cayw_ai::Message;
 use cayw_context::{
-    CursorRange, DEFAULT_PROTOCOL_MARGIN, DreamPlan, SourceRange, SummaryRecord, input_budget,
-    organize_dream, plan_main_session,
+    CursorRange, DreamPlan, SourceRange, SummaryRecord, input_budget, organize_dream,
+    plan_main_session,
 };
 use cayw_core::{CoreEvent, EventRecord};
 use serde::{Deserialize, Serialize};
@@ -1108,7 +1108,7 @@ pub(crate) fn prepare_main_session_input_with_ranges(
     }
     let spans = crate::session_context::units_from_ranges(messages, ranges);
     let block = memory.context_block()?;
-    let budget = match input_budget(window, output_reserve, DEFAULT_PROTOCOL_MARGIN) {
+    let budget = match input_budget(window, output_reserve, 0) {
         Ok(budget) => budget,
         // The conservative window is only a fallback estimate. When it cannot
         // hold the requested output reserve, keep the non-forgotten input
@@ -1730,7 +1730,7 @@ mod tests {
         let kept = Message::user("unforgotten history");
         for (output_reserve, current) in [
             (
-                cayw_context::CONSERVATIVE_CONTEXT_WINDOW,
+                cayw_context::DEFAULT_CONTEXT_WINDOW,
                 Message::user("current request"),
             ),
             (1, Message::user("x".repeat(8_192))),

@@ -1,7 +1,7 @@
 //! One admission slot is shared by a task's model stream and live code cells.
-//! Waiting for permission can release it only when every live cell is stopped
-//! before a capability boundary, no model stream is active and all owned
-//! process work has finished safely.
+//! A permission wait or a wait after a model refusal can release the slot
+//! only when every live cell is stopped before a capability boundary, no
+//! model stream is active and all owned process work has finished safely.
 use crate::{Runtime, RuntimeError, TaskRecord, execution::RunContext, lock};
 use cayw_ai::CancellationToken;
 use serde::Serialize;
@@ -63,12 +63,17 @@ pub(crate) struct Activity {
     changed: Notify,
 }
 impl Activity {
-    fn park_if_idle(&self, context: &RunContext, state: &State) -> Result<(), RuntimeError> {
+    fn park_if_idle(
+        &self,
+        context: &RunContext,
+        state: &State,
+        model_waiting: bool,
+    ) -> Result<(), RuntimeError> {
         if !context.cancel.is_cancelled()
             && !context.unknown.load(std::sync::atomic::Ordering::Acquire)
             && lock(&context.model_recording_error).is_none()
             && !state.model_active
-            && !state.cells.is_empty()
+            && (model_waiting || !state.cells.is_empty())
             && state.cells.values().all(|wait| *wait)
         {
             let host = lock(&context.inner.processes)
@@ -88,7 +93,7 @@ impl Activity {
                 && record.holds_slot
                 && !record.cancel_requested
             {
-                let parked = if state.dependencies.is_empty() {
+                let parked = if !model_waiting && state.dependencies.is_empty() {
                     context.inner.queue.park(&context.task)
                 } else {
                     context.inner.queue.park_dependency(&context.task)
@@ -111,6 +116,10 @@ impl Activity {
             }
         }
         Ok(())
+    }
+    pub(crate) fn park_model_wait(&self, context: &RunContext) -> Result<(), RuntimeError> {
+        let _coordinate = context.inner.coordination.enter()?;
+        self.park_if_idle(context, &lock(&self.state), true)
     }
     pub(crate) fn cell_created(&self, context: &RunContext, id: &str) -> Result<(), RuntimeError> {
         let _coordinate = context.inner.coordination.enter()?;
@@ -137,7 +146,7 @@ impl Activity {
         let mut state = lock(&self.state);
         state.cells.remove(id);
         state.dependencies.remove(id);
-        self.park_if_idle(context, &state)?;
+        self.park_if_idle(context, &state, false)?;
         self.changed.notify_waiters();
         Ok(())
     }
@@ -149,7 +158,7 @@ impl Activity {
             .get_mut(id)
             .ok_or_else(|| RuntimeError::Worker("approval has no live code cell".into()))?;
         *waiting = true;
-        self.park_if_idle(context, &state)?;
+        self.park_if_idle(context, &state, false)?;
         if context.inner.config.approval_mode == crate::ApprovalMode::ModelAuto
             && let Some(manager) = lock(&context.cells_manager)
                 .as_ref()
@@ -173,7 +182,7 @@ impl Activity {
             .ok_or_else(|| RuntimeError::Worker("dependency wait lost its cell".into()))?;
         *waiting = true;
         state.dependencies.insert(id.into());
-        self.park_if_idle(context, &state)?;
+        self.park_if_idle(context, &state, false)?;
         self.changed.notify_waiters();
         Ok(())
     }
@@ -270,7 +279,7 @@ impl ModelActivity {
             let mut state = lock(&context.activity.state);
             state.model_active = false;
             self.active = false;
-            context.activity.park_if_idle(context, &state)?;
+            context.activity.park_if_idle(context, &state, false)?;
             context.activity.changed.notify_waiters();
         }
         Ok(())

@@ -237,9 +237,6 @@ fn name(value: &str) -> Result<()> {
 fn put_model_profile(models: &mut Models, put: Put) -> Result<ProviderConfig> {
     name(&put.name)?;
     let model = put.resolve_model(models.models.get(&put.name))?;
-    if models.models.len() >= 64 && !models.models.contains_key(&put.name) {
-        return Err("at most 64 model profiles are supported".into());
-    }
     models.models.insert(put.name, model.clone());
     Ok(model)
 }
@@ -276,14 +273,15 @@ fn validate_catalog(models: &Models) -> Result<()> {
     {
         return Err("device default model profile is missing".into());
     }
-    if models.models.len() > 64 {
-        return Err("at most 64 model profiles are supported".into());
-    }
     Ok(())
 }
 
 fn read_catalog_bytes(path: &Path) -> Result<(Option<Vec<u8>>, Models)> {
-    let original = read_optional(path)?;
+    let original = match cayw_runtime::local_cli::read_private_config(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let models: Models = original
         .as_deref()
         .map(serde_json::from_slice)
@@ -421,12 +419,6 @@ pub fn save_configured_model(paths: &LocalPaths, model: ProviderConfig) -> Resul
     model.validate()?;
     let _lock = paths.lock_data_dir().map_err(uncertain)?;
     let (original, mut models) = read_catalog(paths)?;
-    if models.models.len() >= 64 && !models.models.contains_key("configured") {
-        return Err(
-            "at most 64 model profiles are supported; remove an unused profile before configuring"
-                .into(),
-        );
-    }
     models.models.insert("configured".into(), model);
     models.default = Some("configured".into());
     validate_catalog(&models)?;
@@ -953,6 +945,26 @@ mod model_credential_tests {
             credential,
             clear_api_key: false,
         }
+    }
+
+    #[test]
+    fn model_directory_round_trips_above_old_count_and_byte_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("models.json");
+        let mut catalog = Models::default();
+        let mut large_model = model();
+        large_model["api_key"] = json!("a".repeat(17_000));
+        for index in 0..65 {
+            let mut profile = put(large_model.clone(), None);
+            profile.name = format!("model-{index}");
+            put_model_profile(&mut catalog, profile).unwrap();
+        }
+        let bytes = pretty(&catalog).unwrap();
+        assert!(bytes.len() > 1024 * 1024);
+        save_config_locked(&path, None, &bytes).unwrap();
+        let (original, reloaded) = read_catalog_bytes(&path).unwrap();
+        assert_eq!(reloaded.models.len(), 65);
+        save_config_locked(&path, original.as_deref(), &bytes).unwrap();
     }
 
     #[test]

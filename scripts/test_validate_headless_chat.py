@@ -34,8 +34,8 @@ class EvidenceTests(unittest.TestCase):
                     connection.append(raw.decode())
                     method = frame['method']
                     params = frame['params']
-                    response = {'version': 1, 'id': frame['id']}
-                    if frame['version'] != 1:
+                    response = {'version': validation.IPC_VERSION, 'id': frame['id']}
+                    if frame['version'] != validation.IPC_VERSION:
                         code = 'unsupported_version'
                     elif method == 'hello' and params['token'] == 'synthetic-token':
                         authenticated = True
@@ -139,7 +139,7 @@ class EvidenceTests(unittest.TestCase):
                 "p=subprocess.Popen(['/bin/sleep','30'],env={'PATH':'/usr/bin:/bin'}); "
                 "print(p.pid,flush=True); sys.stdin.readline()"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            state = {'started_pid': None, 'ended': False, 'launches': 0}
+            state = {'started_pid': None, 'ended': False}
             task = {'id': 'synthetic-original-task', 'worker_id': 'synthetic-worker'}
             class Prompt:
                 child = parent
@@ -149,10 +149,6 @@ class EvidenceTests(unittest.TestCase):
                     parent.wait(timeout=5)
                     state['ended'] = True
                     return [], 1
-            class Repeat:
-                name = 'synthetic-repeat'
-                def finish(self, expected=None):
-                    return [], 1
             class Fixture:
                 def count(self, case):
                     return 0
@@ -160,13 +156,7 @@ class EvidenceTests(unittest.TestCase):
                 def create(self, label):
                     return 'synthetic-session'
                 def launch(self, *args):
-                    state['launches'] += 1
-                    if state['launches'] == 1:
-                        return Prompt()
-                    validation.save(directory / 'synthetic-repeat.stderr.log', {
-                        'code': 'needs_reconciliation', 'session_id': 'synthetic-session',
-                        'outcome_unknown': True})
-                    return Repeat()
+                    return Prompt()
                 def pending(self, session):
                     return {'id': 'synthetic-approval'}
                 def decide(self, *args):
@@ -175,8 +165,6 @@ class EvidenceTests(unittest.TestCase):
                     state['started_pid'] = int(parent.stdout.readline())
                 def tasks(self, session):
                     return [dict(task, state='outcome_unknown' if state['ended'] else 'running')]
-                def get(self, session):
-                    return {'state': 'needs_reconciliation'}
                 def call(self, command, *args, expected=0):
                     if command == 'cancel':
                         value = {'cancelled': True, 'target': {'task_id': task['id']}}
@@ -295,7 +283,7 @@ class EvidenceTests(unittest.TestCase):
                         else:
                             state['running'] = True
                             continue
-                        self.wfile.write(json.dumps({'version': 1, 'id': frame['id'],
+                        self.wfile.write(json.dumps({'version': validation.IPC_VERSION, 'id': frame['id'],
                                                      'result': value}).encode() + b'\n')
                         self.wfile.flush()
                     state['cancelled'] = True

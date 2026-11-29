@@ -64,7 +64,7 @@ cayw tui
 
 `cayw init` 可以提前初始化，但不是启动前提。使用默认位置且缺少文件时，`cayw serve` 会自动完成同样的初始化：在根目录创建 `config.json`（内容为 `{"permissions":[]}`）和 `ipc.token`，并初始化当前工作区的 SQLite 数据库。已有的私有文件不会被替换。根目录的 `init.lock` 串行处理首次配置和访问码创建；完整文件写入后才发布到正式路径。
 
-没有配置模型时，Client 照常启动并报告 `model_configured=false`。TUI 和 WebUI 也可以打开。创建和查询会话可用；`prompt`、`enqueue` 和 `resume` 在入队前返回 `model_not_configured`，不发送模型请求。启动不会弹出配置向导。要使用真实模型，运行 `cayw conf`。它把方案写入设备上的私有 `models.json`，并把该方案设为当前工作区的选用。可选 `api_key` 直接以明文保存在这个普通本地文件中；留空表示服务不需要认证。可选 `context_window` 不填就保持空缺。CAYW 不使用 Keychain、加密或 OAuth，也不会在启动输出、doctor 或 Settings RPC 中回显密钥。可发现的 Client 还会打开主 session 工作区，默认是 `$HOME/CodeAsYouWish`；绝对路径 `CAYW_MAIN_SESSION` 优先。`cayw init` 和 `cayw conf` 不创建这个目录。
+没有配置模型时，Client 照常启动并报告 `model_configured=false`。TUI 和 WebUI 也可以打开。创建和查询会话可用；`prompt`、`enqueue` 和 `resume` 在入队前返回 `model_not_configured`，不发送模型请求。启动不会弹出配置向导。要使用真实模型，运行 `cayw conf`。它把方案写入设备上的私有 `models.json`，并把该方案设为当前工作区的选用。可选 `api_key` 直接以明文保存在这个普通本地文件中；留空表示服务不需要认证。`cayw conf` 的默认上下文窗口为 256,000 token。手写配置省略 `context_window` 时，CAYW 按同样的值估算。CAYW 不使用 Keychain、加密或 OAuth，也不会在启动输出、doctor 或 Settings RPC 中回显密钥。可发现的 Client 还会打开主 session 工作区，默认是 `$HOME/CodeAsYouWish`；绝对路径 `CAYW_MAIN_SESSION` 优先。`cayw init` 和 `cayw conf` 不创建这个目录。
 
 `--db`、`--workspace`、`--listen`、`--token-env` 和 `--config` 仍可显式提供，用于精确控制宿主；显式路径不会被默认根替换。省略这些选项时使用默认位置。默认模式发布一份 Client 级 `client.json`，不是每工作区一份连接记录。完整显式提供 `--db`、`--token-env` 和 `--config` 时，服务不读取或创建 `HOME`/`CAYW_HOME` 下的状态，`--config` 是模型配置的唯一来源；本地模型、plugin 和工作区设置不可用，`settings.*` 请求返回 `settings_unavailable`。显式令牌模式不发布自动发现连接，启动信息中的 `token_file` 为 `null`；客户端应显式提供地址和 IPC 令牌环境变量。
 
@@ -82,7 +82,7 @@ cp examples/headless-client/host.example.json "$CAYW_CHAT_ROOT/host.json"
 
 | 字段 | 含义 |
 | --- | --- |
-| `model` | 完全显式 Headless 的单一模型服务配置；包含服务、API、模型、端点、版本、输出限制、可选上下文窗口、可选 tokenizer 和可选明文 `api_key` |
+| `model` | 完全显式 Headless 的单一模型服务配置。包含服务、API、模型、端点、版本，以及可选的上下文窗口、tokenizer 和明文 `api_key`。Messages 接口要求填写单次输出上限，其他接口可省略 |
 | `scheduler` | 本机执行名额、全部活动任务容量、优先级提升窗口和首次排队期限；省略时使用下文默认值 |
 | `resources` | 同一数据库全部任务的内存声明总额；用于软件准入，不测量或强制限制实际内存 |
 | `content` | 可选的权威内容目录、Device 标识和存放限额；必须与模型工作区分离 |
@@ -97,7 +97,7 @@ cp examples/headless-client/host.example.json "$CAYW_CHAT_ROOT/host.json"
 | `permissions` | 宿主预先允许的精确能力名和完整 JSON 参数；空数组表示调用需要审批 |
 | `requests` | 可选的任务能力申请策略和限额；列出精确可申请操作，不直接批准申请 |
 
-`profiles` 的 `kind` 为 `build`、`test`、`check`、`lint` 或 `format`。程序、参数和环境由宿主提供，模型不能用工具参数替换。配置文件最多 1 MiB。加载配置不发模型请求，不启动程序；启动 Runtime 时会按同一配置检查实际工作区。
+`profiles` 的 `kind` 为 `build`、`test`、`check`、`lint` 或 `format`。程序、参数和环境由宿主提供，模型不能用工具参数替换。加载配置不发模型请求，不启动程序；启动 Runtime 时会按同一配置检查实际工作区。
 
 例如，预先允许一次精确范围的读取可以写成：
 
@@ -143,7 +143,7 @@ cp examples/headless-client/host.example.json "$CAYW_CHAT_ROOT/host.json"
 
 ## 连接模型服务和本机 IPC
 
-默认本地 Client 从当前工作区的 `models.json` 读取选中方案。使用 `cayw conf` 生成或替换 `configured` 方案。旧 `config.json.model` 只作一次性迁移，迁移后删除。完全显式 Headless 才从 `--config` 的 `model` 对象读取模型。两条路径使用同一结构；`api_key` 可省略：
+本地 Client 根据当前工作区的 `model-selection.json` 从设备的 `<CAYW_HOME>/models.json` 选择方案。用 `cayw conf` 生成或替换 `configured` 方案。完全显式 Headless 使用 `--config` 的 `model` 对象。
 
 ```json
 {
@@ -152,14 +152,12 @@ cp examples/headless-client/host.example.json "$CAYW_CHAT_ROOT/host.json"
     "api": "chat_completions",
     "id": "opencode-go/deepseek-v4.1-flash",
     "base_url": "http://127.0.0.1:3425/v1",
-    "api_version": "v1",
-    "max_output_tokens": 4096,
-    "api_key": "replace-with-authorized-key"
+    "api_version": "v1"
   }
 }
 ```
 
-除 `api_key` 外，其余模型字段都必填。`api_key` 留空或省略表示服务不需要认证。填写后会以明文保存在私有普通文件中。`max_output_tokens` 是正整数，限制单次模型输出，不是任务总费用上限。服务与 API 组合固定如下。这张表说明配置选择；实际通过的服务、模型、传输和源码见四格式矩阵，官方直连仍未验证：
+以上示例使用免密服务。服务需要认证时，添加 `api_key`。密钥以明文保存在私有普通文件中。`max_output_tokens` 设为正整数时会限制单次模型输出。Messages 接口必填，其他接口可省略。`context_window` 可以设为 1 到 1,500,000 token，省略时按 256,000 token 估算。下表列出服务和 API 的配置组合。实测结果见[四格式矩阵](validation/issue-10-provider-protocols-macos.md)。
 
 | `service` | `api` | `api_version` | `base_url` 示例 |
 | --- | --- | --- | --- |
@@ -174,11 +172,11 @@ cp examples/headless-client/host.example.json "$CAYW_CHAT_ROOT/host.json"
 | `magpie` | `stream_generate_content` | `v1beta` | `http://127.0.0.1:3425/v1beta` |
 | `magpie` | `generate_content` | `v1beta` | `http://127.0.0.1:3425/v1beta`；仅有本地固定数据覆盖 |
 
-Anthropic 的版本通过 `anthropic-version` 请求头发送，其余版本由所选 API 声明。当前入口只接受表中版本；其他版本不会被静默替换。模型名称必须明确；Gemini 接受模型名称或 `models/名称`。可信宿主可以指定合法 HTTP 或 HTTPS 地址、主机、端口和部署前缀，包括 `localhost`。适配器在该前缀后追加 `chat/completions`、`responses`、`messages` 或 Gemini 的 `models/…:方法` 路径；表中地址只是示例。URL 禁止携带用户名、密码、查询参数或片段。未知字段、矛盾组合和无效输出限制会在读取模型凭据及联网前失败。选定服务/API 不证明任意网关已经兼容；本机固定响应也不能当作官方服务证据。HTTP 客户端读取 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及其小写形式，并遵循 `NO_PROXY` 绕过名单。自动重试和跳转仍关闭，TLS 证书验证仍开启。
+Anthropic 的版本通过 `anthropic-version` 请求头发送，其余版本由所选 API 声明。当前入口只接受表中版本；其他版本不会被静默替换。模型名称必须明确；Gemini 接受模型名称或 `models/名称`。可信宿主可以指定合法 HTTP 或 HTTPS 地址、主机、端口和部署前缀，包括 `localhost`。适配器在该前缀后追加 `chat/completions`、`responses`、`messages` 或 Gemini 的 `models/…:方法` 路径；表中地址只是示例。URL 禁止携带用户名、密码、查询参数或片段。未知字段、矛盾组合和无效输出限制会在读取模型凭据及联网前失败。选定服务/API 不证明任意网关已经兼容；本机固定响应也不能当作官方服务证据。HTTP 客户端读取 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及其小写形式，并遵循 `NO_PROXY` 绕过名单。HTTP 适配器保留 TLS 证书验证，关闭自动重试和跳转。CAYW 收到 Magpie 的临时限流后，同一模型路由的请求会等到名额恢复。前台模型轮次最多补发一次。
 
 加载模型方案时会校验可选 `api_key` 是否能作为 HTTP 请求头值使用，但不会发送请求。构造适配器时直接使用该字段；省略时不发送模型认证头。宿主仍单独读取 `--token-env` 指定的 IPC 令牌。`--offline` 要求没有选中的真实模型，同时提供两者会被拒绝。`--offline` 使用本机固定响应，不联网；加入 `--demo-authorized` 后才预先授权演示任务的两个精确文件调用。
 
-旧的 `CAYW_PROVIDER_BASE_URL`、`CAYW_PROVIDER_API_KEY`、`CAYW_MODEL` 和 `api_key_env` 都不能选择或覆盖模型。迁移时把端点、模型和可选密钥写入当前工作区的 `models.json`，然后删除旧启动设置。Rust 宿主可调用 `HeadlessConfig::model()` 和 `ProviderConfig::build()`，将得到的适配器和模型传给原有 `Runtime::open`。没有 `build_with_environment` 兼容入口。通用 `Runtime::open` 的 Provider 注入接口保持不变。
+旧的 `CAYW_PROVIDER_BASE_URL`、`CAYW_PROVIDER_API_KEY`、`CAYW_MODEL` 和 `api_key_env` 都不能选择或覆盖模型。用设备模型列表或显式 Headless 配置指定端点、模型和可选密钥。Rust 宿主可调用 `HeadlessConfig::model()` 和 `ProviderConfig::build()`，将得到的适配器和模型传给原有 `Runtime::open`。没有 `build_with_environment` 兼容入口。通用 `Runtime::open` 的 Provider 注入接口保持不变。
 
 真实模型请求需要本任务的明确授权与预算。以下命令只展示已授权后使用的完全显式 Headless 入口。模型密钥来自私有 `host.json` 的可选 `api_key`；不要把该文件内容、命令输出或访问码复制进验收记录：
 
@@ -195,7 +193,7 @@ Anthropic 的版本通过 `anthropic-version` 请求头发送，其余版本由�
 
 启动宿主、创建或读取会话不发模型请求。`prompt` 才启动任务。默认的 `cayw-client` 从数据根的 Client 级 `client.json` 自动发现唯一 Client，再由 Client 路由当前工作区；只有显式 Headless 连接时才需要地址和 IPC 令牌。模型配置和密钥由对应工作区 Runtime 持有。独立 `examples/headless-client` 的 SDK 模式仍要显式提供 `--db` 和 `--workspace`，并允许省略 `model` 对象。创建、查询、审批、取消和恢复命令都不会构造模型适配器。若原数据库使用默认以外的宿主策略，控制命令仍须传入对应的可信配置。SDK `prompt` 在任务入队前检查模型对象。
 
-`cayw serve` 的 IPC 请求等待上限只在配置了任务执行期限时派生，取该期限加 60 秒。配置 `budgets.max_run_time_ms: 900000` 时，派生值为 960 秒。没有配置任务执行期限时，服务不派生请求等待上限，`runtime.health.request_timeout_ms` 返回 `null`，客户端等到任务完成或连接断开。客户端先用一个短连接读取并关闭，再把该值用于执行和观察连接。缺失、`null`、类型错误、零值或不可表示的期限会在任务入队前报错。任务执行期限、Host 调用期限、取消和断连清理继续独立生效。自行编写 IPC 宿主时，宿主应报告自己的实际等待上限；通用 Runtime SDK 的健康信息不推测传输设置。
+`cayw serve` 的 IPC 请求等待上限只在配置了任务执行期限时派生，取该期限加 60 秒。配置 `budgets.max_run_time_ms: 900000` 时，派生值为 960 秒。没有配置任务执行期限时，服务不派生请求等待上限，`runtime.health.request_timeout_ms` 返回 `null`，客户端等到任务完成或连接断开。客户端先用一个短连接读取并关闭，再把该值用于执行和观察连接。字段缺失或值为 `null` 时，客户端一直等待。类型错误、零值或不可表示的期限会在任务入队前报错。任务执行期限、Host 调用期限、取消和断连清理继续独立生效。自行编写 IPC 宿主时，宿主应报告自己的实际等待上限；通用 Runtime SDK 的健康信息不推测传输设置。
 
 在默认根和当前工作区下，`cayw-client create` 不需要 `--mode`、`--address` 或 `--token-env`；它读取 Client 级 `client.json`，并使用当前工作区路由。`get`、`prompt` 等命令仍显式传 `--session`。客户端输出逐行 JSON，不提供交互式聊天界面。
 
@@ -286,7 +284,7 @@ cayw_chat tasks --session "$CAYW_SESSION_ID"
 cayw_chat audit --session "$CAYW_SESSION_ID" --after 0 --limit 25
 ```
 
-取消请求、取消确认和 Device 清理是三件不同的事。`cancelled: true` 不能证明进程已回收。需核对原任务、原 Worker 和 `processes_stopped` 的 `drained` 记录。清理成功也不能证明外部业务效果已撤销。工具执行期间取消可能保留 `outcome_unknown`；会话进入 `needs_reconciliation` 后拒绝新任务，不自动重做。
+取消请求、取消确认和 Device 清理各有记录。`cancelled: true` 表示取消已确认。用原任务、原 Worker 和 `processes_stopped` 的 `drained` 记录核对进程清理。工具执行期间取消可能留下 `outcome_unknown`，表示原操作的效果仍待核对。清理确认后，普通会话可以接收新任务，同时保留原任务和未知能力记录。若清理仍待核对，会话会拒绝新任务。每次执行都需要显式提交。
 
 事件通过有界页面读取。只重接观察时，不再次提交 `prompt`：
 
@@ -297,7 +295,7 @@ cayw_chat events --session "$CAYW_SESSION_ID" --limit 25 \
 
 客户端先核对整页游标连续，写出并刷新 stdout 后，再原子保存 `{session_id, after}`。每次 `events` 只读一页；重复调用直到页面为空，才能确认已取完当前后缀。不同会话的游标文件在新任务入队前被拒绝。输出或游标保存失败后，显式重开可能重复显示已经打印的一页，但不会静默跳过未完整处理的一页。
 
-页大小同时受条数和字节限制。默认 IPC 单帧最多 8 MiB，Core 的事件页字节预算为 4 MiB + 64 KiB，单条持久事件也不得超过该预算；`--limit 1000` 的条数合法，也可能因事件内容较大而超限。客户端收到事件页过大的明确响应后，会在同一游标将请求条数减半，直到一页能够传输；`events` 命令和 `prompt` 的事件读取共用这一处理。单条事件仍超限时返回错误，不推进这页游标。客户端只重复事件读取，不重发任务。历史真实记录中，459 条事件的完整响应为 1,339,283 字节，当时通过手动改为每页 25 条读完；该历史结果保留原样。`audit` 仍应按最后一条审计游标手动分页；同一会话的审计游标可以有间隔，事件游标则必须连续。
+IPC v2 默认每帧最多 64 MiB。服务端将较大的响应按顺序分帧，客户端还原完整响应后再处理。事件页还受 Core 的条数和字节限制。客户端收到事件页过大的明确响应后，会在同一游标将请求条数减半。`events` 命令和 `prompt` 的事件读取共用这一处理。单条事件仍超限时返回错误，游标停在该页之前。分页重读只涉及事件。`audit` 应按最后一条审计游标手动分页。审计游标可以有间隔，事件游标必须连续。
 
 IPC 的执行连接丢失会取消它承载的原执行。客户端报告错误，不自动重连或重发。另起客户端读取原会话、任务与事件。只读事件连接的关闭不会替另一个连接重发任务。
 
@@ -324,7 +322,7 @@ cayw_chat recover --session "$CAYW_SESSION_ID"
 }
 ```
 
-`max_concurrent_runs`、`max_accepted_tasks` 和 `fairness_after_dispatches` 的上述值也是默认值。`max_queue_time_ms` 可选；省略时不限制首次准入的排队时间。`max_concurrent_runs` 是执行名额 K，允许 1..1024。`max_accepted_tasks` 是全部活动任务容量 C，必须不小于 K，最多 100000；它包含排队、执行、审批等待和清理待核对的任务。同一 Session 只接受一个活动任务。超出 C 返回 `queue_full`，同一 Session 重复入队返回 `busy`，都不创建替代任务。
+上面的 4 个执行名额、64 个活动任务和 60 秒排队期限是显式设置的示例。省略时默认不限制这三项。只设置 `max_accepted_tasks` 时，执行名额与活动任务容量取相同值。`fairness_after_dispatches` 默认为 8。`max_concurrent_runs` 是执行名额 K，`max_accepted_tasks` 是全部活动任务容量 C，C 必须不小于 K。活动任务包含排队、执行、审批等待和清理待核对的任务。同一 Session 只接受一个活动任务。超出已配置的 C 返回 `queue_full`，同一 Session 重复入队返回 `busy`。
 
 `fairness_after_dispatches` 是提升窗口 A，允许 1..100000。可信宿主可通过 Rust `enqueue_scheduled` 或 IPC `task.enqueue_scheduled` 固定 `low`、`normal`、`high` 优先级。普通入队采用 `normal`。模型文字和工具参数不能设置优先级。
 
@@ -332,13 +330,13 @@ cayw_chat recover --session "$CAYW_SESSION_ID"
 
 `max_queue_time_ms` 限制首次准入的排队时间。审批后恢复、模型后续轮次和新的能力调用共用原任务的总时间、调用和输出预算，不重新获得预算。
 
-可信宿主可在安全停止且没有活动或清理待核对任务时，重新配置调度和资源总额。调整由持久状态和实例间协调共同检查；并存实例不能分别按不同策略继续准入。重开本身不接管旧执行，不清除未知效果或清理占用。
+可信宿主可在停止同一数据库上的其他 Runtime 后，调整调度和资源配置。如果只移除执行数、活动任务数或内存声明限额，原任务可以继续保留在队列中。其他变更须等活动任务结束并完成清理。重开本身不接管旧执行，不清除未知效果或清理占用。
 
 审批等待时，只有没有活动模型请求、全部代码单元都停在执行前的审批边界，且该任务没有活动进程、未结束的终端或需要核对的进程/终端记录，任务才会归还执行名额。`exec_command` 已返回不表示后台进程已停止；后台进程仍运行或终端输出尚未读完时，任务继续占用原名额。安全归还名额后 Task 状态为 `waiting_approval`，`holds_slot=false`。Task、Attempt、Worker、围栏和独占执行归属保留。允许或拒绝后，原任务进入新的就绪轮次，重新取得名额后才把结果交回代码单元；取消直接进入停止和清理路径。其他代码单元仍执行时，审批等待不会提前归还该任务的名额。
 
 Rust `scheduler_page(after, limit)` 和认证 IPC `runtime.scheduler` 返回相同的查询结果。`limit` 为 1..1000；Rust 调用显式传入该值，IPC 省略时采用 100。`after` 使用上一页的 `next_after`。页面按任务受理顺序列出全部活动状态，不是下次派发顺序。页末任务结束后，它的 ID 仍可作游标；读到 `next_after=null` 才表示该次遍历已到末尾。任务在遍历期间可以继续变化，页面不冻结整个队列。
 
-每条任务包含 `state`、`holds_slot`、原执行身份、`priority`、`ready_order`、`ready_since_dispatch`、`dispatches` 和错误原因。`dispatch_count` 是持久派发总数。`draining` 表示停止新执行，但清理或记录仍需显式恢复；`holds_slot` 明确它是否保留原执行名额。已经安全归还名额的审批任务，后续记录失败仍占 C，但不会凭空占用另一个任务的名额。`outcome_unknown` 是终态历史，原会话继续通过 `needs_reconciliation` 保留核对义务。清理未确认的原执行不能提前释放它持有的名额。
+每条任务包含 `state`、`holds_slot`、原执行身份、`priority`、`ready_order`、`ready_since_dispatch`、`dispatches` 和错误原因。`dispatch_count` 是持久派发总数。`draining` 表示停止新执行，但清理或记录仍需显式恢复；`holds_slot` 明确它是否保留原执行名额。已经安全归还名额的审批任务，后续记录失败仍占 C，但不会凭空占用另一个任务的名额。`outcome_unknown` 是终态历史，保留原操作和未知结果供核对。原执行确认清理后，普通会话可以接收新任务。清理仍待核对时，原执行继续占用它持有的名额。
 
 当前 `cayw-client` CLI 没有调度控制命令；可信 Rust 宿主或 `cayw_ipc::Client` 使用上述公开接口。审批、取消和结果继续核对原 Task/Attempt，不按 Session 名称替换执行身份。
 
@@ -356,7 +354,7 @@ Rust `scheduler_page(after, limit)` 和认证 IPC `runtime.scheduler` 返回相�
 }
 ```
 
-`resources` 省略时总额为 1 GiB。它累加宿主为任务声明的内存字节，只决定是否准入。同一数据库的所有 Runtime 连接共用总额。它不测量实际内存，也不限制进程实际分配。Rust `enqueue_with_resources` 和认证 IPC `task.enqueue_with_resources` 同时记录输入、意图、优先级和 `TaskResources`。其中 `declared_memory_bytes` 省略时为 0，表示没有预留声明。超过总额的申请在创建任务前拒绝；余额不足的就绪任务等待，并保持原队首规则。审批安全等待归还执行名额时同时归还声明，再次准入时重新核对。清理或持久记录未确认时保留原名额和声明。
+上面的 1 GiB 是显式配置的示例。省略 `resources` 时，所有任务的内存声明总额只受持久计数器的存储范围约束。设置总额后，同一数据库的所有 Runtime 连接按同一数值核对内存声明。这个数值只用于准入。实际内存分配由操作系统管理。Rust `enqueue_with_resources` 和认证 IPC `task.enqueue_with_resources` 同时记录输入、意图、优先级和 `TaskResources`。其中 `declared_memory_bytes` 省略时为 0，表示没有预留声明。超过总额的申请在创建任务前拒绝；余额不足的就绪任务等待，并保持原队首规则。审批安全等待归还执行名额时同时归还声明，再次准入时重新核对。清理或持久记录未确认时保留原名额和声明。
 
 `runtime.resources` 与 Rust `resources()` 查询配置、当前声明及能力矩阵。CPU 配额、实际内存硬上限、GPU 分配或隔离、I/O 带宽限制均不支持。明确设置 `hard_memory_limit_bytes`、`cpu_quota_percent`、`io_bandwidth_bytes_per_sec`（即使为 0），或非零 `gpu_units`，会在入队前拒绝。进程输出字节和运行时间使用原 Host/Device 的软件预算；耗尽后取消原执行并等待清理。它们不代表 CPU 时间或磁盘带宽限制。查询不输出无法测量的零值。
 

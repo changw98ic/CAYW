@@ -170,10 +170,7 @@ impl Runtime {
             let selected = crate::lock(&self.inner.selection);
             (
                 selected.model.context_window,
-                selected
-                    .model
-                    .max_output_tokens
-                    .unwrap_or(cayw_context::DEFAULT_OUTPUT_RESERVE),
+                selected.model.max_output_tokens.unwrap_or_default(),
             )
         };
         crate::session_context::prepare_provider_input_with_ranges(
@@ -213,10 +210,7 @@ impl Runtime {
             let selected = crate::lock(&self.inner.selection);
             (
                 selected.model.context_window,
-                selected
-                    .model
-                    .max_output_tokens
-                    .unwrap_or(cayw_context::DEFAULT_OUTPUT_RESERVE),
+                selected.model.max_output_tokens.unwrap_or_default(),
             )
         };
         let forgotten = self.inner.memory.forgotten_cursor_ranges(id)?;

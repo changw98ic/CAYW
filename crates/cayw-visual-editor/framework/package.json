@@ -1,6 +1,6 @@
 {
   "name": "cayw-visual-editor-framework",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Framework source mapping and Vite preview companion for the CAYW visual editor",
   "type": "module",

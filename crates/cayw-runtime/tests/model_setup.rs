@@ -181,8 +181,14 @@ async fn pipe_conf_saves_workspace_profile_and_preserves_host_settings() {
     assert_eq!(models_file, root.path().join("models.json"));
     let saved: Value = serde_json::from_slice(&std::fs::read(&models_file).unwrap()).unwrap();
     assert_eq!(saved["default"], "configured");
-    let mut expected = model_config("fixture-model", 4096);
-    expected["context_window"] = json!(128000);
+    let expected = json!({
+        "service": "openai",
+        "api": "chat_completions",
+        "id": "fixture-model",
+        "base_url": "http://127.0.0.1:9/v1",
+        "api_version": "v1",
+        "context_window": 256_000
+    });
     assert_eq!(saved["models"]["configured"], expected);
     let selection_file = only_state_dir(root.path()).join("model-selection.json");
     let selection: Value =
@@ -462,8 +468,52 @@ async fn explicit_conf_cancel_and_save_do_not_create_local_state() {
     assert_eq!(report["model_configured"], true);
     let saved: Value = serde_json::from_slice(&std::fs::read(&config_file).unwrap()).unwrap();
     let mut expected = model_config("headless-model", 128);
-    expected["context_window"] = json!(128000);
+    expected["context_window"] = json!(256_000);
     assert_eq!(saved["model"], expected);
     assert!(!root.path().join("workspaces").exists());
     assert!(!home.path().join(".cayw").exists());
+}
+
+#[tokio::test]
+async fn explicit_conf_reads_and_rewrites_a_config_larger_than_one_mib() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    private_dir(root.path());
+    let config_file = root.path().join("headless.json");
+    let key = "a".repeat(1024 * 1024 + 1);
+    let mut model = model_config("old-model", 128);
+    model["api_key"] = json!(key);
+    let resources = json!({"max_declared_memory_bytes": 4096});
+    let original = json!({"model": model, "resources": resources});
+    std::fs::write(&config_file, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut configured = cli(home.path(), workspace.path(), root.path());
+    configured.args(["conf", "--config"]).arg(&config_file);
+    let input = format!("openai\n\nhttp://127.0.0.1:9/v1\nnew-model\n{key}\n128\n\n\n\n");
+    let output = run_with_input(configured, input.as_bytes()).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&config_file).unwrap();
+    assert!(bytes.len() > 1024 * 1024);
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["model"]["id"], "new-model");
+    assert!(saved["model"]["api_key"].as_str() == Some(key.as_str()));
+    assert_eq!(saved["resources"], resources);
+    let runtime = cayw_runtime::HeadlessConfig::load(&config_file)
+        .unwrap()
+        .into_runtime_config()
+        .unwrap();
+    assert_eq!(runtime.resources.max_declared_memory_bytes, 4096);
+    assert_eq!(
+        std::fs::metadata(&config_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 }

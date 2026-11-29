@@ -25,6 +25,7 @@ fn assistant(calls: Vec<ToolCall>) -> AssistantMessage {
         provider_metadata: Default::default(),
         stop_reason: StopReason::ToolUse,
         error_message: None,
+        retry_after_ms: None,
         timestamp: 1,
         duration_ms: None,
     }

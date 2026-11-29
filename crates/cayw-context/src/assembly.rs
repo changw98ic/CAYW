@@ -9,11 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::ContextError;
 
 /// Used when the selected model plan has no `context_window`.
-pub const CONSERVATIVE_CONTEXT_WINDOW: u64 = 8_192;
-/// Protocol slack subtracted from the window together with the output reserve.
-pub const DEFAULT_PROTOCOL_MARGIN: u64 = 1_024;
-/// Output reserve used only when the model plan omits `max_output_tokens`.
-pub const DEFAULT_OUTPUT_RESERVE: u64 = 1_024;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 256_000;
+/// Largest context window accepted by CAYW model configuration.
+pub const MAX_CONTEXT_WINDOW: u64 = 1_500_000;
 /// Completed turns at or below this estimate reuse their own text. No model call.
 pub const SHORT_TURN_TOKENS: u64 = 256;
 pub const ESTIMATOR_ID: &str = "utf8-bytes/1";
@@ -58,6 +56,17 @@ pub struct InputBudget {
     pub window_was_default: bool,
 }
 
+impl InputBudget {
+    /// Estimate maintenance usage without putting a new limit on the model request.
+    pub fn maintenance_output_estimate(&self, input_bytes: u64) -> u64 {
+        if self.output_reserve == 0 {
+            self.window.saturating_sub(input_bytes)
+        } else {
+            self.output_reserve
+        }
+    }
+}
+
 /// `B = W - O - R`, and `T` is three quarters of `B` so ordinary appends still fit.
 /// Compression starts at half of `T`, not half of the window.
 pub fn input_budget(
@@ -65,17 +74,12 @@ pub fn input_budget(
     output_reserve: u64,
     margin: u64,
 ) -> Result<InputBudget, ContextError> {
-    if output_reserve == 0 {
-        return Err(ContextError::Invalid(
-            "output reserve must be positive".into(),
-        ));
-    }
     let window_was_default = window.is_none();
-    let window = window.unwrap_or(CONSERVATIVE_CONTEXT_WINDOW);
-    if !(1..=10_000_000).contains(&window) {
-        return Err(ContextError::Invalid(
-            "context window must be 1..=10000000".into(),
-        ));
+    let window = window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    if !(1..=MAX_CONTEXT_WINDOW).contains(&window) {
+        return Err(ContextError::Invalid(format!(
+            "context window must be 1..={MAX_CONTEXT_WINDOW}"
+        )));
     }
     let available = window.saturating_sub(output_reserve);
     let margin = margin.min(available.saturating_sub(1));
@@ -815,10 +819,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_window_uses_the_conservative_default() {
-        let budget = input_budget(None, DEFAULT_OUTPUT_RESERVE, DEFAULT_PROTOCOL_MARGIN).unwrap();
+    fn missing_window_uses_the_default_without_implicit_reservations() {
+        let budget = input_budget(None, 0, 0).unwrap();
         assert!(budget.window_was_default);
-        assert_eq!(budget.window, CONSERVATIVE_CONTEXT_WINDOW);
+        assert_eq!(budget.window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(budget.input_limit, DEFAULT_CONTEXT_WINDOW);
+        assert!(input_budget(Some(MAX_CONTEXT_WINDOW), 0, 0).is_ok());
+        assert!(input_budget(Some(MAX_CONTEXT_WINDOW + 1), 0, 0).is_err());
         assert!(budget.replace_at <= budget.input_limit);
         assert_eq!(budget.compress_at, budget.replace_at / 2);
     }

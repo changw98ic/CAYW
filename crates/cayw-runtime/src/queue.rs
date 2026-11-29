@@ -23,8 +23,9 @@ impl Queue {
     ) -> Result<Self, RuntimeError> {
         let requested = QueuePolicy::new(concurrency, capacity, fairness_after, resources)?;
         // A database that already recorded one complete policy adopts a
-        // different explicit host policy only after every other Runtime has
-        // stopped and no task is live. The exclusive policy lock prevents an
+        // different policy only after every other Runtime has stopped. Other
+        // than removing admission limits, changes require a settled queue.
+        // The exclusive policy lock prevents an
         // old in-memory connection from admitting work against a policy that
         // was already replaced.
         if cayw_queue::read_policy(path)?.is_some_and(|stored| stored != requested) {

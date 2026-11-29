@@ -12,9 +12,7 @@ use std::{
 
 use cayw_agent::AgentEvent;
 use cayw_ai::CancellationToken;
-use cayw_context::{
-    DEFAULT_OUTPUT_RESERVE, DEFAULT_PROTOCOL_MARGIN, SourceRange, estimate_text, log_id,
-};
+use cayw_context::{DEFAULT_CONTEXT_WINDOW, SourceRange, estimate_text, log_id};
 use cayw_core::CoreEvent;
 use serde::Deserialize;
 
@@ -25,7 +23,7 @@ use crate::{
         overlaps_forgotten, reserve_maintenance, settle_reservation,
     },
     main_memory::{MemoryCandidate, now_ms, user_evidence},
-    session_context::{JobKind, ReservationSpec, effective_input_budget},
+    session_context::{JobKind, ReservationSpec},
 };
 
 const MEMORY_WRITER_SYSTEM_PROMPT: &str = r#"You are the main-session memory writer. Read the new user-input turns and the existing memory entries, then emit JSON only with no extra prose:
@@ -239,10 +237,7 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
         (
             model_is_configured(&strong.config, &selected.model),
             selected.model.context_window,
-            selected
-                .model
-                .max_output_tokens
-                .unwrap_or(DEFAULT_OUTPUT_RESERVE),
+            selected.model.max_output_tokens.unwrap_or_default(),
         )
     };
     if !configured {
@@ -300,9 +295,6 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
         prompt.push_str(&format!("[{}] {}\n", turn.log_id, turn.text));
     }
 
-    let margin = effective_input_budget(window, output_reserve)
-        .map(|b| b.margin)
-        .unwrap_or(DEFAULT_PROTOCOL_MARGIN);
     let input_bytes = estimate_text(&prompt)
         .tokens
         .saturating_add(estimate_text(MEMORY_WRITER_SYSTEM_PROMPT).tokens);
@@ -310,7 +302,7 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
     drop(runtime);
     drop(strong);
 
-    let Some((reservation_id, budget_root, provider, mut model)) = reserve_maintenance(
+    let Some((reservation_id, budget_root, dispatch)) = reserve_maintenance(
         &inner,
         &session_id,
         ReservationSpec {
@@ -318,8 +310,14 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
             start_cursor,
             end_cursor,
             input_bytes,
-            margin,
-            output_max: output_reserve,
+            margin: 0,
+            output_max: if output_reserve == 0 {
+                window
+                    .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+                    .saturating_sub(input_bytes)
+            } else {
+                output_reserve
+            },
         },
         &cancel,
         |s| {
@@ -334,10 +332,8 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
         return;
     };
 
-    model.max_output_tokens = Some(output_reserve);
     let outcome = consume_maintenance_stream(
-        provider,
-        model,
+        dispatch,
         MEMORY_WRITER_SYSTEM_PROMPT,
         &prompt,
         cancel.clone(),

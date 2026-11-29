@@ -416,7 +416,10 @@ impl Backend {
         if context.inner.config.main_session && lock(&context.inner.work_router).is_some() {
             catalog.retain(|tool| crate::work_tools::main_session_relays(&tool.name));
         }
-        if !context.inner.config.main_session && lock(&context.inner.work_owner).is_some() {
+        if context.is_dispatched_work
+            && !context.inner.config.main_session
+            && lock(&context.inner.work_owner).is_some()
+        {
             catalog.push(crate::work_tools::child_review_definition());
         }
         crate::processes::register(&context, base.clone())?;

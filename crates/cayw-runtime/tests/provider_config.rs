@@ -68,6 +68,37 @@ async fn each_service_and_api_can_be_selected_without_authentication() {
     }
 }
 
+#[test]
+fn output_limit_is_optional_except_for_messages() {
+    for (service, api, version) in [
+        ("openai", "chat_completions", "v1"),
+        ("openai", "responses", "v1"),
+        ("gemini", "stream_generate_content", "v1beta"),
+        ("gemini", "generate_content", "v1beta"),
+        ("magpie", "chat_completions", "v1"),
+        ("anthropic", "messages", "2023-06-01"),
+        ("magpie", "messages", "2023-06-01"),
+    ] {
+        let mut model = provider(service, api, version, "http://127.0.0.1:9");
+        model.as_object_mut().unwrap().remove("max_output_tokens");
+        let config = load(json!({"model":model}));
+        if api == "messages" {
+            assert!(
+                config
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("required by the Messages API")
+            );
+        } else {
+            let config = config.unwrap();
+            let profile = config.model().unwrap();
+            assert!(profile.public_view().get("max_output_tokens").is_none());
+            assert_eq!(profile.build().unwrap().model.max_output_tokens, None);
+        }
+    }
+}
+
 // Break caught: Magpie can select only Chat, or a routed Gemini ID is rejected as an official name.
 #[tokio::test]
 async fn magpie_selects_all_native_protocols_with_exact_routed_models() {
@@ -110,6 +141,26 @@ async fn magpie_selects_all_native_protocols_with_exact_routed_models() {
         assert_eq!(configured.model.provider, "magpie");
         assert_eq!(configured.model.id, id);
     }
+}
+
+#[test]
+fn model_configuration_accepts_the_maximum_context_window() {
+    let mut model = provider("openai", "responses", "v1", "http://127.0.0.1:9");
+    model["context_window"] = json!(1_500_000);
+    let config = load(json!({"model":model})).unwrap();
+    assert_eq!(
+        config
+            .model()
+            .unwrap()
+            .build()
+            .unwrap()
+            .model
+            .context_window,
+        Some(1_500_000)
+    );
+
+    model["context_window"] = json!(1_500_001);
+    assert!(load(json!({"model":model})).is_err());
 }
 
 #[test]

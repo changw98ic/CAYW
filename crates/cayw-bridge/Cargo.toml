@@ -10,17 +10,17 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 cayw-ai.workspace = true
-cayw-codemode = { path = "../cayw-codemode", version = "0.1.0" }
-cayw-host = { path = "../cayw-host", version = "0.1.0" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
+cayw-host = { path = "../cayw-host", version = "0.1.1" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"
 tokio.workspace = true
 
 [dev-dependencies]
-cayw-sources = { path = "../cayw-sources", version = "0.1.0" }
-cayw-core = { path = "../cayw-core", version = "0.1.0" }
-cayw-agent = { path = "../cayw-agent", version = "0.1.0" }
+cayw-sources = { path = "../cayw-sources", version = "0.1.1" }
+cayw-core = { path = "../cayw-core", version = "0.1.1" }
+cayw-agent = { path = "../cayw-agent", version = "0.1.1" }
 futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util"] }
 

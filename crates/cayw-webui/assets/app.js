@@ -507,6 +507,8 @@ export function stateLabel(snapshot, view, defaultApprovalMode = 'explicit') {
     });
     return allAuto ? '自动审批中' : '等待审批';
   }
+  const liveMessage = view ? view.liveMessage : snapshot?.open_message;
+  if (liveMessage?.stop_reason === 'pending' && (Number.isSafeInteger(liveMessage.retry_after_ms) || typeof liveMessage.error_message === 'string')) return '等待模型名额';
   if (view?.writes.length) return '正在处理';
   if (frozen(snapshot, view)) return '已停住';
   const name = stateName(snapshot);
