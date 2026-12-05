@@ -28,11 +28,11 @@ fn settings(root: &Path) -> RuntimeConfig {
     let mut config = RuntimeConfig {
         max_concurrent_runs: 1,
         max_queued_runs: 1,
-        max_run_time: Duration::from_secs(90),
+        max_run_time: Some(Duration::from_secs(90)),
         ..Default::default()
     };
     config.codemode.timeout = Duration::from_secs(60);
-    config.host.call_timeout = Duration::from_secs(60);
+    config.host.call_timeout = Some(Duration::from_secs(60));
     config.host.profiles.insert(
         "tree".into(),
         Profile {
@@ -1393,11 +1393,11 @@ fn chain_settings(
     let mut config = RuntimeConfig {
         max_concurrent_runs: 1,
         max_queued_runs: 1,
-        max_run_time: Duration::from_secs(90),
+        max_run_time: Some(Duration::from_secs(90)),
         ..Default::default()
     };
     config.codemode.timeout = Duration::from_secs(60);
-    config.host.call_timeout = Duration::from_secs(60);
+    config.host.call_timeout = Some(Duration::from_secs(60));
     let mut args = vec![
         "chain".into(),
         root.to_string_lossy().into_owned(),
@@ -2192,7 +2192,7 @@ async fn runtime_deadline_stops_the_real_chain_before_resource_release() {
         4096,
         false,
     ));
-    config.max_run_time = Duration::from_secs(10);
+    config.max_run_time = Some(Duration::from_secs(10));
     let rt = Runtime::open(
         dir.path().join("session.db"),
         dir.path().join("workspace"),

@@ -189,7 +189,7 @@ fn setup() -> tempfile::TempDir {
 fn config(registry: &Registry, calls: &[(&str, Value)]) -> RuntimeConfig {
     RuntimeConfig {
         bridge: Some(registry.consumer()),
-        max_run_time: Duration::from_secs(15),
+        max_run_time: Some(Duration::from_secs(15)),
         permissions: calls
             .iter()
             .map(|(name, arguments)| ScopedPermission::exact(*name, arguments.clone()))

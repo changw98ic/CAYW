@@ -682,11 +682,19 @@ async fn call_host(
     });
     run.clock.lock().expect("VM clock poisoned").paused = Some(Instant::now());
     let pause = Pause(run.clone());
-    let deadline = tokio::time::Instant::now() + run.limits.host_wait;
+    let deadline = run
+        .limits
+        .host_wait
+        .map(|wait| tokio::time::Instant::now() + wait);
     let result = tokio::select! {
         biased;
         _ = run.cancel.cancelled() => Err(run.fail(Fault::new(ErrorKind::Cancelled, "CodeMode execution cancelled"))),
-        _ = tokio::time::sleep_until(deadline) => Err(run.fail(Fault::new(ErrorKind::Timeout, "CodeMode Host wait limit reached"))),
+        _ = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(run.fail(Fault::new(ErrorKind::Timeout, "CodeMode Host wait limit reached"))),
         result = std::future::poll_fn(|cx| {
             if let Err(fault) = run.check() {
                 return std::task::Poll::Ready(Err(fault));
@@ -770,7 +778,9 @@ async fn call_service(
     };
     let host_wait = matches!(operation, VmOperation::Store | VmOperation::Load);
     let deadline = if host_wait {
-        Some(tokio::time::Instant::now() + run.limits.host_wait)
+        run.limits
+            .host_wait
+            .map(|wait| tokio::time::Instant::now() + wait)
     } else if operation == VmOperation::Yield {
         None
     } else {

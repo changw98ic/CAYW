@@ -729,7 +729,7 @@ async fn external_call_deadline_retains_unknown_and_cancels_child_token() {
             external: Some(external.clone()),
             // Durable generation admission must finish before testing an actual
             // dispatched service timeout, including on a busy test filesystem.
-            call_timeout: Duration::from_secs(2),
+            call_timeout: Some(Duration::from_secs(2)),
             ..Default::default()
         },
     );

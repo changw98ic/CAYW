@@ -157,7 +157,7 @@ impl Fixture {
         let ipc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ipc_addr = ipc_listener.local_addr().unwrap();
         let mut ipc_config = ServerConfig::new(IPC_TOKEN);
-        ipc_config.request_timeout = Duration::from_secs(20);
+        ipc_config.request_timeout = Some(Duration::from_secs(20));
         let ipc_stop = stop.child_token();
         let ipc_cancel = runtime.ipc_cancel.clone();
         let watcher_stop = ipc_stop.clone();
@@ -214,7 +214,7 @@ impl Fixture {
         let ipc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ipc_addr = ipc_listener.local_addr().unwrap();
         let mut ipc_config = ServerConfig::new(IPC_TOKEN);
-        ipc_config.request_timeout = Duration::from_secs(20);
+        ipc_config.request_timeout = Some(Duration::from_secs(20));
         let ipc_stop = stop.child_token();
         let ipc_cancel = runtime.ipc_cancel.clone();
         let watcher_stop = ipc_stop.clone();
@@ -1683,7 +1683,7 @@ async fn serve_marker_ipc(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut config = ServerConfig::new(token);
-    config.request_timeout = Duration::from_secs(20);
+    config.request_timeout = Some(Duration::from_secs(20));
     let task = tokio::spawn(cayw_ipc::serve(
         listener,
         Arc::new(MarkerRuntime { marker }),

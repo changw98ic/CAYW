@@ -27,7 +27,7 @@ const USAGE: &str = "cayw [--workspace DIR] [--offline]                 # defaul
 
 pub(crate) struct WorkspaceHost {
     runtime: Arc<Runtime>,
-    request_timeout_ms: u64,
+    request_timeout_ms: Option<u64>,
     settings: Option<tokio::sync::Mutex<cli_settings::Settings>>,
     resources: tokio::sync::Mutex<Option<cli_workspaces::WorkspaceResources>>,
     model_available: bool,
@@ -37,7 +37,7 @@ pub(crate) struct WorkspaceHost {
 impl WorkspaceHost {
     fn new(
         runtime: Arc<Runtime>,
-        request_timeout_ms: u64,
+        request_timeout_ms: Option<u64>,
         settings: Option<cli_settings::Settings>,
         resources: cli_workspaces::WorkspaceResources,
         model_available: bool,
@@ -630,11 +630,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let configuration = json!({
         "max_total_tokens":config.max_total_tokens,
         "max_turns":config.max_turns,
-        "max_run_time_ms":config.max_run_time.as_millis(),
+        "max_run_time_ms":config.max_run_time.map(|time| time.as_millis()),
         "max_capability_calls":config.max_capability_calls,
         "max_capability_bytes":config.max_capability_bytes,
-        "host_wait_ms":config.codemode.host_wait.as_millis(),
-        "host_call_timeout_ms":config.host.call_timeout.as_millis(),
+        "host_wait_ms":config.codemode.host_wait.map(|time| time.as_millis()),
+        "host_call_timeout_ms":config.host.call_timeout.map(|time| time.as_millis()),
         "profiles":config.host.profiles.keys().collect::<Vec<_>>(),
         "profile_io":"pipes",
         "exact_permission_count":config.permissions.len(),
@@ -645,47 +645,53 @@ async fn run() -> Result<(), Box<dyn Error>> {
         "pi_compat_enabled":pi_compat_enabled,
         "pi_installed":pi_installed,
     });
-    let request_timeout = match config
-        .max_run_time
-        .checked_add(std::time::Duration::from_secs(60))
-    {
-        Some(timeout) => timeout,
-        None => {
-            return cli_workspaces::cleanup_failed_setup(
-                workspace_resources,
-                "server request timeout calculation overflowed".into(),
-            )
-            .await;
-        }
+    let request_timeout = match config.max_run_time {
+        Some(max_run_time) => match max_run_time.checked_add(std::time::Duration::from_secs(60)) {
+            Some(timeout) => Some(timeout),
+            None => {
+                return cli_workspaces::cleanup_failed_setup(
+                    workspace_resources,
+                    "server request timeout calculation overflowed".into(),
+                )
+                .await;
+            }
+        },
+        None => None,
     };
-    if request_timeout.is_zero()
-        || std::time::Instant::now()
-            .checked_add(request_timeout)
-            .is_none()
-    {
-        return cli_workspaces::cleanup_failed_setup(
-            workspace_resources,
-            "server request timeout is invalid or non-representable".into(),
-        )
-        .await;
-    }
-    let request_timeout_ms: u64 = match u64::try_from(request_timeout.as_millis()) {
-        Ok(timeout) => timeout,
-        Err(_) => {
-            return cli_workspaces::cleanup_failed_setup(
-                workspace_resources,
-                "server request timeout in milliseconds exceeds u64".into(),
-            )
-            .await;
+    let request_timeout_ms: Option<u64> = match request_timeout {
+        Some(request_timeout) => {
+            if request_timeout.is_zero()
+                || std::time::Instant::now()
+                    .checked_add(request_timeout)
+                    .is_none()
+            {
+                return cli_workspaces::cleanup_failed_setup(
+                    workspace_resources,
+                    "server request timeout is invalid or non-representable".into(),
+                )
+                .await;
+            }
+            let timeout_ms = match u64::try_from(request_timeout.as_millis()) {
+                Ok(timeout) => timeout,
+                Err(_) => {
+                    return cli_workspaces::cleanup_failed_setup(
+                        workspace_resources,
+                        "server request timeout in milliseconds exceeds u64".into(),
+                    )
+                    .await;
+                }
+            };
+            if timeout_ms == 0 {
+                return cli_workspaces::cleanup_failed_setup(
+                    workspace_resources,
+                    "server request timeout in milliseconds must be non-zero".into(),
+                )
+                .await;
+            }
+            Some(timeout_ms)
         }
+        None => None,
     };
-    if request_timeout_ms == 0 {
-        return cli_workspaces::cleanup_failed_setup(
-            workspace_resources,
-            "server request timeout in milliseconds must be non-zero".into(),
-        )
-        .await;
-    }
     let provider_name = model.provider.clone();
     let model_name = model.id.clone();
     let mut local_server = if default_database {

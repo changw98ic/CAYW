@@ -49,7 +49,7 @@ fn setup() -> (tempfile::TempDir, Runtime, Arc<Semaphore>) {
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("release"), "allowed to exit").unwrap();
     let mut config = RuntimeConfig {
-        max_run_time: Duration::from_secs(20),
+        max_run_time: Some(Duration::from_secs(20)),
         ..Default::default()
     };
     config.host.profiles.insert(

@@ -653,7 +653,7 @@ async fn warm_read_spends_each_original_runtime_call_budget() {
         calls: AtomicUsize::new(0),
     });
     let mut config = RuntimeConfig {
-        max_capability_calls: 1,
+        max_capability_calls: Some(1),
         ..Default::default()
     };
     config.host.frozen_reads = true;

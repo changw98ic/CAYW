@@ -70,11 +70,10 @@ pub use fleet::{AgentRunMode, FleetMember, FleetMemberState, FleetView};
 pub use input::{ImageInput, TaskInput};
 pub use launch::{HeadlessConfig, PiCompatConfig};
 pub use model_requests::{
-    ModelBudgetContinuation, ModelBudgetContinuationRecord, ModelCostStatus, ModelRequestIdentity,
-    ModelRequestLedger, ModelRequestObservation, ModelRequestOrigin, ModelRequestReconciledOutcome,
-    ModelRequestReconciliation, ModelRequestReconciliationRecord,
-    ModelRequestReconciliationVerifier, ModelRequestRecord, ModelRequestTerminal,
-    ModelReservationPolicy, ModelUsageObservation,
+    ModelCostStatus, ModelRequestIdentity, ModelRequestLedger, ModelRequestObservation,
+    ModelRequestOrigin, ModelRequestReconciledOutcome, ModelRequestReconciliation,
+    ModelRequestReconciliationRecord, ModelRequestReconciliationVerifier, ModelRequestRecord,
+    ModelRequestTerminal, ModelUsageObservation,
 };
 pub use permissions::{ApprovalChoice, ScopedPermission};
 pub use plannotator::PlanFeedbackInput;
@@ -121,12 +120,14 @@ pub struct RuntimeConfig {
     pub max_prompt_bytes: usize,
     pub max_history_bytes: usize,
     pub max_event_bytes: usize,
-    pub max_total_tokens: u64,
-    pub max_turns: usize,
-    pub max_run_time: Duration,
-    pub max_queue_time: Duration,
-    pub max_capability_calls: usize,
-    pub max_capability_bytes: usize,
+    /// Task budgets are off unless the trusted host configures them. `None`
+    /// means the limit is not applied at all.
+    pub max_total_tokens: Option<u64>,
+    pub max_turns: Option<usize>,
+    pub max_run_time: Option<Duration>,
+    pub max_queue_time: Option<Duration>,
+    pub max_capability_calls: Option<usize>,
+    pub max_capability_bytes: Option<usize>,
     /// Soft UTF-8 JSON size (bytes) above which Host/tool results are stored in
     /// ContentStore and replaced with a result handle stub for the model.
     /// Requires `content`. `0` disables. Default: 32 KiB.
@@ -172,12 +173,12 @@ impl Default for RuntimeConfig {
             max_prompt_bytes: 256 * 1024,
             max_history_bytes: 16 * 1024 * 1024,
             max_event_bytes: 2 * 1024 * 1024,
-            max_total_tokens: 128_000,
-            max_turns: 32,
-            max_run_time: Duration::from_secs(300),
-            max_queue_time: Duration::from_secs(60),
-            max_capability_calls: 128,
-            max_capability_bytes: 8 * 1024 * 1024,
+            max_total_tokens: None,
+            max_turns: None,
+            max_run_time: None,
+            max_queue_time: None,
+            max_capability_calls: None,
+            max_capability_bytes: None,
             auto_externalize_threshold_bytes:
                 crate::results::DEFAULT_AUTO_EXTERNALIZE_THRESHOLD_BYTES,
             grant_lifetime: Duration::from_secs(300),
@@ -211,6 +212,14 @@ impl RuntimeConfig {
                 "auto_externalize_threshold_bytes must be at most 1 MiB".into(),
             ));
         }
+        let budgets_invalid = self.max_total_tokens == Some(0)
+            || self.max_turns == Some(0)
+            || self.max_capability_calls == Some(0)
+            || self.max_capability_bytes == Some(0)
+            || [self.max_run_time, self.max_queue_time]
+                .into_iter()
+                .flatten()
+                .any(|d| d.is_zero() || std::time::Instant::now().checked_add(d).is_none());
         if self.max_concurrent_runs == 0
             || self.max_concurrent_runs > 1024
             || self.max_queued_runs < self.max_concurrent_runs
@@ -220,13 +229,11 @@ impl RuntimeConfig {
             || self.max_prompt_bytes == 0
             || self.max_history_bytes == 0
             || self.max_event_bytes == 0
-            || self.max_total_tokens == 0
-            || self.max_turns == 0
-            || self.max_capability_calls == 0
-            || self.max_capability_bytes == 0
-            || [self.max_run_time, self.max_queue_time, self.grant_lifetime]
-                .into_iter()
-                .any(|d| d.is_zero() || std::time::Instant::now().checked_add(d).is_none())
+            || budgets_invalid
+            || self.grant_lifetime.is_zero()
+            || std::time::Instant::now()
+                .checked_add(self.grant_lifetime)
+                .is_none()
         {
             return Err(RuntimeError::InvalidInput(
                 "runtime budgets must be positive and queue capacity must cover concurrency".into(),
@@ -270,6 +277,9 @@ pub(crate) struct Inner {
     config: RuntimeConfig,
     active: Mutex<BTreeMap<String, ActiveRun>>,
     budget_locks: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Requests this process currently has in flight, keyed by request id.
+    /// The projection uses this to tell live holds from crash-abandoned ones.
+    in_flight: Mutex<BTreeMap<String, ModelRequestIdentity>>,
     fleet: fleet::FleetRegistry,
     binding_cache: session::BindingCache,
     changed: Notify,
@@ -291,6 +301,18 @@ impl Inner {
             locks.insert(budget_session_id.to_string(), Arc::downgrade(&lock));
             lock
         }
+    }
+
+    pub(crate) fn in_flight_requests(&self) -> BTreeMap<String, ModelRequestIdentity> {
+        lock(&self.in_flight).clone()
+    }
+
+    pub(crate) fn mark_in_flight(&self, identity: ModelRequestIdentity) {
+        lock(&self.in_flight).insert(identity.request_id.clone(), identity);
+    }
+
+    pub(crate) fn clear_in_flight(&self, request_id: &str) {
+        lock(&self.in_flight).remove(request_id);
     }
 }
 
@@ -437,6 +459,7 @@ impl Runtime {
                 selection: Mutex::new(ConfiguredProvider { provider, model }),
                 active: Mutex::new(BTreeMap::new()),
                 budget_locks: Mutex::new(BTreeMap::new()),
+                in_flight: Mutex::new(BTreeMap::new()),
                 fleet: fleet::FleetRegistry::default(),
                 binding_cache: session::BindingCache::default(),
                 changed: Notify::new(),

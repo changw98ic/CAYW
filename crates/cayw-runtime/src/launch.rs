@@ -250,38 +250,23 @@ impl HeadlessConfig {
             config.fairness_after_dispatches = value;
         }
         if let Some(value) = self.scheduler.max_queue_time_ms {
-            config.max_queue_time = Duration::from_millis(value);
+            config.max_queue_time = Some(Duration::from_millis(value));
         }
         let budgets = self.budgets;
-        if let Some(value) = budgets.max_total_tokens {
-            config.max_total_tokens = value;
-        }
-        if let Some(value) = budgets.max_turns {
-            config.max_turns = value;
-        }
-        if let Some(value) = budgets.max_run_time_ms {
-            config.max_run_time = Duration::from_millis(value);
-        }
-        if let Some(value) = budgets.max_capability_calls {
-            config.max_capability_calls = value;
-        }
-        if let Some(value) = budgets.max_capability_bytes {
-            config.max_capability_bytes = value;
-        }
+        config.max_total_tokens = budgets.max_total_tokens;
+        config.max_turns = budgets.max_turns;
+        config.max_run_time = budgets.max_run_time_ms.map(Duration::from_millis);
+        config.max_capability_calls = budgets.max_capability_calls;
+        config.max_capability_bytes = budgets.max_capability_bytes;
         if let Some(value) = budgets.auto_externalize_threshold_bytes {
             config.auto_externalize_threshold_bytes = value;
         }
-        if let Some(value) = budgets.host_wait_ms {
-            config.codemode.host_wait = Duration::from_millis(value);
-        }
-        if let Some(value) = budgets.host_call_timeout_ms {
-            config.host.call_timeout = Duration::from_millis(value);
-        }
-        if config.codemode.host_wait.is_zero()
-            || config.codemode.host_wait > Duration::from_secs(3600)
-            || Instant::now()
-                .checked_add(config.codemode.host_wait)
-                .is_none()
+        config.codemode.host_wait = budgets.host_wait_ms.map(Duration::from_millis);
+        config.host.call_timeout = budgets.host_call_timeout_ms.map(Duration::from_millis);
+        if let Some(host_wait) = config.codemode.host_wait
+            && (host_wait.is_zero()
+                || host_wait > Duration::from_secs(3600)
+                || Instant::now().checked_add(host_wait).is_none())
         {
             return Err(invalid(
                 "host_wait_ms must be positive and at most one hour",

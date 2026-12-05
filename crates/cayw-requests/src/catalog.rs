@@ -84,7 +84,7 @@ impl HostIdentity {
             "max_argument_bytes":config.max_argument_bytes,"max_result_bytes":config.max_result_bytes,
             "max_total_bytes":config.max_total_bytes,"max_calls":config.max_calls,
             "max_file_bytes":config.max_file_bytes,"max_list_entries":config.max_list_entries,
-            "call_timeout_ns":config.call_timeout.as_nanos().to_string(),
+            "call_timeout_ns":config.call_timeout.map(|timeout| timeout.as_nanos().to_string()),
             "process_timeout_ns":config.process_timeout.as_nanos().to_string(),
             "max_process_output_bytes":config.max_process_output_bytes,
         });

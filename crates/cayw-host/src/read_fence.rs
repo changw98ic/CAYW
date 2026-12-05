@@ -550,9 +550,7 @@ impl Host {
         &self,
         cancel: CancellationToken,
     ) -> Result<Option<PendingMutation>, CapabilityError> {
-        let deadline = Instant::now()
-            .checked_add(self.config.call_timeout)
-            .ok_or_else(|| failure("invalid deadline"))?;
+        let deadline = crate::call_deadline(self.config.call_timeout)?;
         let _file = acquire(self, false, &cancel, deadline).await?;
         pending(self, read_state(self)?.as_ref())
     }
@@ -560,9 +558,7 @@ impl Host {
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<ReadFenceFault>, CapabilityError> {
-        let deadline = Instant::now()
-            .checked_add(self.config.call_timeout)
-            .ok_or_else(|| failure("invalid deadline"))?;
+        let deadline = crate::call_deadline(self.config.call_timeout)?;
         let _file = acquire(self, false, &cancel, deadline).await?;
         read_faults(self)
     }
@@ -582,9 +578,7 @@ impl Host {
                 ));
             }
         }
-        let deadline = Instant::now()
-            .checked_add(self.config.call_timeout)
-            .ok_or_else(|| failure("invalid deadline"))?;
+        let deadline = crate::call_deadline(self.config.call_timeout)?;
         let _file = acquire(self, true, &cancel, deadline).await?;
         let state =
             read_state(self)?.ok_or_else(|| failure("original generation state is absent"))?;
@@ -643,9 +637,7 @@ impl Host {
                 ));
             }
         }
-        let deadline = Instant::now()
-            .checked_add(self.config.call_timeout)
-            .ok_or_else(|| failure("invalid deadline"))?;
+        let deadline = crate::call_deadline(self.config.call_timeout)?;
         let _file = acquire(self, true, &cancel, deadline).await?;
         let saved = read_state(self)?;
         if pending(self, saved.as_ref())?.as_ref() != Some(&evidence.pending) {

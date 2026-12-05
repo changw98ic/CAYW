@@ -254,7 +254,7 @@ async fn opening_journals_cannot_restart_the_host_deadline() {
     let host = host(
         root.path(),
         HostConfig {
-            call_timeout: Duration::from_secs(1),
+            call_timeout: Some(Duration::from_secs(1)),
             workspace: Some(cayw_workspace::Limits {
                 syntax_validator: validator.clone(),
                 ..Default::default()
@@ -566,9 +566,9 @@ async fn host_wait_stops_keep_their_type_before_execution() {
                     audit.clone(),
                     HostConfig {
                         call_timeout: if cancelled {
-                            Duration::from_secs(5)
+                            Some(Duration::from_secs(5))
                         } else {
-                            Duration::from_millis(100)
+                            Some(Duration::from_millis(100))
                         },
                         ..Default::default()
                     },

@@ -143,13 +143,13 @@ hello 响应之后，如果握手读取器已缓冲其他字节（包括未结�
 | `max_requests_per_connection` | 65536 | 每连接已见 ID 总数上限，至少 2 |
 | `max_id_bytes` | 128 | 单个 ID 的字节数上限，最多帧上限的一半 |
 | `response_queue_capacity` | 64 | 每连接等待写出的响应数上限 |
-| `request_timeout` | 30 s | 单个处理器运行期限，不含取消清理时间 |
+| `request_timeout` | 不限制（`None`） | 单个处理器运行期限；等待处理器完成或连接关闭，不含取消清理时间 |
 | `handshake_timeout` | 5 s | 完整 hello 收发期限 |
 | `frame_timeout` | 60 s | 从读到首字节起收齐该帧的期限；等待下一帧不会中断正在处理的请求 |
 | `write_timeout` | 5 s | 从响应入队到完整写出的一次期限 |
 | `cancellation_grace` | 250 ms | 取消后继续轮询处理器的最长时间 |
 
-客户端 `ClientConfig::default()` 使用同名的帧、同时执行数、ID 数量和 ID 长度默认值；`write_queue_capacity=64`、`connect_timeout=5s`、`request_timeout=30s`、`write_timeout=5s`。connect 期限覆盖 TCP 建连和整个 hello；request 期限覆盖本地接纳后到终态。所有待回应 ID，包括取消确认，都有后台期限。未终结 ID 数最多为协商后 `max_in_flight` 的两倍。计数和期限不能为零，也拒绝会使 Tokio 容量或时间运算溢出的配置。
+客户端 `ClientConfig::default()` 使用同名的帧、同时执行数、ID 数量和 ID 长度默认值；`write_queue_capacity=64`、`connect_timeout=5s`、`request_timeout=None`、`write_timeout=5s`。connect 期限覆盖 TCP 建连和整个 hello。request 期限覆盖本地接纳后到终态；`None` 表示一直等待服务器响应或连接关闭。持久的 prompt 方法仍由服务端 `prompt_timeout` 和取消结算覆盖。未终结 ID 数最多为协商后 `max_in_flight` 的两倍。计数和配置的期限不能为零，也拒绝会使 Tokio 容量或时间运算溢出的配置。
 
 服务端不建立无限业务队列；超出处理器上限返回 `busy`。客户端容量不足时在发送前返回已知失败。响应队列满时立即关闭连接；写不出去或排队超过期限也会关闭连接，并取消该连接所有处理器。缓冲区在数量和单帧字节数上均有界；宿主应结合实际响应大小调小这些限制。
 

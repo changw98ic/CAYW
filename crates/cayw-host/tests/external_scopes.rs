@@ -983,7 +983,7 @@ async fn injected_service_deadline_uses_original_timeout_and_cancels_child() {
         Arc::new(Gate::default()),
         audit.clone(),
         HostConfig {
-            call_timeout: Duration::from_millis(500),
+            call_timeout: Some(Duration::from_millis(500)),
             ..Default::default()
         },
     )

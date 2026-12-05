@@ -832,7 +832,7 @@ async fn run_window(root: &Path, point: &str) -> Result<()> {
         "the offline fixture model request must be accounted before recovery"
     );
     assert!(
-        !ledger_before.budget_unknown,
+        !ledger_before.usage_unknown,
         "this fixture reports complete usage; recovery must not create a model unknown hold"
     );
     let recovered = reopened.recover(&identity.session_id)?;

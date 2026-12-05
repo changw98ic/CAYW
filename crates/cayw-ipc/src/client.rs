@@ -199,7 +199,10 @@ impl State {
             id.clone(),
             Pending {
                 reply: None,
-                deadline: Some(Instant::now() + self.config.request_timeout),
+                deadline: self
+                    .config
+                    .request_timeout
+                    .map(|timeout| Instant::now() + timeout),
                 sent: false,
             },
         );
@@ -437,9 +440,13 @@ impl Client {
         params: Value,
         cancel: CancellationToken,
     ) -> Reply {
-        let deadline = Instant::now() + self.owner.state.config.request_timeout;
-        self.request_inner(method, params, cancel, Some(deadline))
-            .await
+        let deadline = self
+            .owner
+            .state
+            .config
+            .request_timeout
+            .map(|timeout| Instant::now() + timeout);
+        self.request_inner(method, params, cancel, deadline).await
     }
 
     /// Send one call without a client-side response deadline. The server may

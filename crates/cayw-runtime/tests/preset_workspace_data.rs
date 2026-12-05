@@ -61,7 +61,7 @@ fn setup() -> tempfile::TempDir {
 }
 fn config() -> RuntimeConfig {
     RuntimeConfig {
-        max_run_time: Duration::from_secs(30),
+        max_run_time: Some(Duration::from_secs(30)),
         ..Default::default()
     }
 }

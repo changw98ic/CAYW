@@ -630,7 +630,7 @@ async fn host_wait_bounds_started_host_hang_and_records_unknown() {
     let (_dir, _journal, host, manager) = setup(
         CellLimits::default(),
         Limits {
-            host_wait: Duration::from_millis(40),
+            host_wait: Some(Duration::from_millis(40)),
             shutdown_grace: Duration::from_millis(20),
             ..Limits::default()
         },

@@ -42,13 +42,16 @@ fn public_configuration_maps_fixed_profiles_budgets_and_exact_permissions_withou
         .unwrap()
         .into_runtime_config()
         .unwrap();
-    assert_eq!(config.max_total_tokens, 2048);
-    assert_eq!(config.max_turns, 8);
-    assert_eq!(config.max_run_time, Duration::from_millis(90000));
-    assert_eq!(config.max_capability_calls, 8);
-    assert_eq!(config.max_capability_bytes, 1048576);
-    assert_eq!(config.codemode.host_wait, Duration::from_millis(45000));
-    assert_eq!(config.host.call_timeout, Duration::from_millis(50000));
+    assert_eq!(config.max_total_tokens, Some(2048));
+    assert_eq!(config.max_turns, Some(8));
+    assert_eq!(config.max_run_time, Some(Duration::from_millis(90000)));
+    assert_eq!(config.max_capability_calls, Some(8));
+    assert_eq!(config.max_capability_bytes, Some(1048576));
+    assert_eq!(
+        config.codemode.host_wait,
+        Some(Duration::from_millis(45000))
+    );
+    assert_eq!(config.host.call_timeout, Some(Duration::from_millis(50000)));
     let profile = &config.host.profiles["tree"];
     assert_eq!(profile.kind, cayw_host::ProfileKind::Test);
     assert_eq!(
@@ -171,7 +174,7 @@ fn omitted_settings_keep_runtime_defaults_and_grant_no_permissions() {
     let defaults = RuntimeConfig::default();
     for (input, tokens) in [
         (json!({}), defaults.max_total_tokens),
-        (json!({"budgets":{"max_total_tokens":73}}), 73),
+        (json!({"budgets":{"max_total_tokens":73}}), Some(73)),
     ] {
         let config = serde_json::from_value::<HeadlessConfig>(input)
             .unwrap()

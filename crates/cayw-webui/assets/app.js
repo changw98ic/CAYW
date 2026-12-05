@@ -151,7 +151,6 @@ const readMethods = new Set([
   'runtime.fleet',
   'session.context_overview',
   'session.run_inspector',
-  'model.budget.status',
   'artifacts.list',
   'artifacts.preview',
   'artifacts.action_list',
@@ -166,33 +165,6 @@ export class RpcError extends Error {
     this.status = status;
     this.auth = status === 403 || status === 401 || (code === 'forbidden' && status === 403);
   }
-}
-
-export function unstartedContinuationCancelTarget(task, sessionId, taskId) {
-  const pristine = object(task)
-    && task.id === taskId
-    && task.session_id === sessionId
-    && task.state === 'queued'
-    && task.worker_id === null
-    && task.attempt_id === null
-    && task.dispatches === 0
-    && task.holds_slot === false
-    && task.cancel_requested === false
-    && safeCursor(task.fence);
-  if (!pristine) {
-    throw new RpcError(
-      'budget_continuation_cleanup_unknown',
-      '新任务已不再是从未领取的 queued 状态；无法证明模型请求未开始。',
-      true
-    );
-  }
-  return {
-    session_id: task.session_id,
-    task_id: task.id,
-    worker_id: task.worker_id,
-    attempt_id: task.attempt_id,
-    fence: task.fence,
-  };
 }
 
 export function beginWrite(view, key, method, params = {}) {
@@ -434,7 +406,6 @@ function boot() {
     'blocked-notice', 'blocked-text', 'open-fork', 'approvals', 'live-section', 'live-text', 'event-log', 'event-count',
     'prompt-form', 'prompt', 'prompt-status', 'send-button', 'cancel-button', 'fork-dialog', 'fork-form',
     'fork-label', 'fork-confirm', 'fork-error', 'fork-button', 'close-fork',
-    'model-budget-dialog', 'model-budget-form', 'model-budget-summary', 'model-budget-confirm', 'model-budget-error', 'continue-model-budget', 'close-model-budget',
     'refresh-capabilities', 'capability-content',
     'panel-sidebar', 'panel-sidebar-status', 'panel-sidebar-guide', 'panel-sidebar-open', 'refresh-panels',
     'panel-bottom', 'panel-bottom-status', 'panel-bottom-guide', 'panel-bottom-open',
@@ -455,7 +426,6 @@ function boot() {
   let promptPending = new Set();
   let approvalPending = new Set();
   const taskAdmissions = new Map();
-  let budgetDecision = null;
   let selectionGeneration = 0;
   let listGeneration = 0;
   let promptRevision = 0;
@@ -473,6 +443,7 @@ function boot() {
     needs_reconciliation: '工具副作用尚未核对，需要由宿主检查真实结果。',
     needs_reconciliation_outcome_unknown: '工具副作用尚未核对，需要由宿主检查真实结果。',
     tool_outcome_unknown: '工具结果尚未核对，需要由宿主检查真实副作用。',
+    budget_exceeded: '已用完配置的预算，本次执行已停止。',
   })[error?.code] ?? (error?.outcome_unknown ? '连接中断或请求结果待确认。页面不会自动重发，请等待事件同步或由宿主核对。' : error?.message ?? '发生未知错误。'), 2500);
   const report = error => {
     ui['global-error'].textContent = error ? errorText(error) : '';
@@ -486,45 +457,6 @@ function boot() {
       promptRevision++;
     }
   };
-
-  function finishBudgetDecision(approved) {
-    const pending = budgetDecision;
-    budgetDecision = null;
-    if (ui['model-budget-dialog'].open) ui['model-budget-dialog'].close();
-    ui['model-budget-confirm'].checked = false;
-    ui['model-budget-error'].textContent = '';
-    if (pending) pending.resolve(approved ? pending.proposal : null);
-  }
-
-  function confirmModelBudget(status) {
-    const proposal = status?.continuation;
-    if (!status?.budget_unknown || !object(proposal) || !Array.isArray(proposal.expected)
-      || !Number.isSafeInteger(proposal.additional_tokens) || proposal.additional_tokens <= 0
-      || !Number.isSafeInteger(proposal.token_limit) || proposal.token_limit <= 0) {
-      throw new RpcError('invalid_response', 'Runtime 返回的模型预算恢复方案无效；没有创建新任务。');
-    }
-    finishBudgetDecision(false);
-    ui['model-budget-summary'].textContent = `先前有 ${proposal.unknown_request_count} 个模型请求用量未知，保留预留 ${status.reserved_tokens} token。本次只为一个新任务增加最多 ${proposal.additional_tokens} token；累计上限变为 ${proposal.token_limit} token。`;
-    ui['model-budget-confirm'].checked = false;
-    ui['model-budget-error'].textContent = '';
-    ui['model-budget-dialog'].showModal();
-    return new Promise(resolve => { budgetDecision = { proposal, resolve }; });
-  }
-
-  ui['model-budget-form'].addEventListener('submit', event => {
-    event.preventDefault();
-    if (!budgetDecision) return;
-    if (!ui['model-budget-confirm'].checked) {
-      ui['model-budget-error'].textContent = '请先确认保留未知预留并增加列明的有限额度。';
-      return;
-    }
-    finishBudgetDecision(true);
-  });
-  ui['close-model-budget'].addEventListener('click', () => finishBudgetDecision(false));
-  ui['model-budget-dialog'].addEventListener('cancel', event => {
-    event.preventDefault();
-    finishBudgetDecision(false);
-  });
 
   async function rpc(method, params = {}, scope = sessionWorkspaces.get(params.session_id) || workspaceId) {
     const controller = new AbortController();
@@ -1259,7 +1191,8 @@ function boot() {
 
           const pTokens = el('p', 'small', `Tokens 总量: ${tokens.total_tokens || 0} (输入: ${tokens.input || 0}, 输出: ${tokens.output || 0}, 推理: ${tokens.reasoning || 0})`);
           const pCache = el('p', 'small', `缓存读取: ${cache.cache_read || tokens.cache_read || 0}, 缓存写入: ${cache.cache_write || tokens.cache_write || 0}, 命中率: ${cache.hit_rate != null ? (cache.hit_rate * 100).toFixed(1) + '%' : '0.0%'}`);
-          const pLedger = el('p', 'small', `账本结算: ${stats.ledger_settled_tokens || 0}, 预留: ${stats.ledger_reserved_tokens || 0}, 剩余: ${stats.ledger_remaining_tokens || 0}${stats.budget_unknown ? ' [预算未知]' : ''}`);
+          const remaining = stats.ledger_remaining_tokens;
+          const pLedger = el('p', 'small', `账本结算: ${stats.ledger_settled_tokens || 0}, 预留: ${stats.ledger_reserved_tokens || 0}, 未知计费: ${stats.ledger_charged_unknown_tokens || 0}, 剩余: ${remaining == null ? '不限' : remaining}${stats.usage_unknown ? ' [用量未知]' : ''}`);
           const pCost = el('p', 'small', `费用结算状态: ${cost.status || 'unknown'}${cost.amount ? ` (${cost.amount} ${cost.currency || 'USD'})` : ''}`);
           const pRounds = el('p', 'small', `请求次数: ${stats.request_count || 0}, 对话轮次: ${stats.turn_count || 0}`);
 
@@ -1446,7 +1379,6 @@ function boot() {
     ui['session-picker'].open = true;
     setPromptValue('');
     ui['fork-dialog'].close();
-    finishBudgetDecision(false);
     if ($('settings-dialog')?.open) $('settings-dialog').close();
     panelCatalog = null;
     openedPanels = [];
@@ -1780,14 +1712,12 @@ function boot() {
   }
 
   let writeSequence = 0;
-  async function writeRpc(id, method, params, budgetProposal = null) {
+  async function writeRpc(id, method, params) {
     const scope = sessionWorkspaces.get(id) || workspaceId;
     sessionWorkspaces.set(id, scope);
     const login = loginGeneration;
     const key = ++writeSequence;
     const view = views.get(id);
-    let admittedTaskId = null;
-    let resumeStarted = false;
     if (view) rememberView(beginWrite(view, key, method, params));
     if (id === selected) renderView();
     try {
@@ -1803,43 +1733,11 @@ function boot() {
         taskAdmissions.set(id, admission);
         if (id === selected) renderComposer();
         const taskId = await admission;
-        admittedTaskId = taskId;
-        if (budgetProposal) {
-          await rpc('model.budget.continue', {
-            session_id: id,
-            task_id: taskId,
-            expected: budgetProposal.expected,
-            additional_tokens: budgetProposal.additional_tokens,
-            token_limit: budgetProposal.token_limit,
-            confirm: true,
-          }, scope);
-        }
-        resumeStarted = true;
         result = await rpc('task.resume', { task_id: taskId }, scope);
       } else result = await rpc(method, params, scope);
       if (login === loginGeneration && views.has(id)) rememberView(finishWrite(views.get(id), key, null, result));
       return result;
     } catch (error) {
-      if (admittedTaskId && !resumeStarted) {
-        const grantError = error;
-        try {
-          const task = await rpc('task.get', { task_id: admittedTaskId }, scope);
-          const target = unstartedContinuationCancelTarget(task, id, admittedTaskId);
-          const cancelled = await rpc('session.cancel', target, scope);
-          if (cancelled?.cancelled !== true) throw new Error('Runtime 未确认取消从未领取的新任务。');
-          error = new RpcError(
-            'budget_continuation_not_executed',
-            `模型预算授权失败；新任务已在从未领取的 queued 状态下取消，模型请求未开始：${grantError.message || String(grantError)}`,
-            false
-          );
-        } catch (cleanup) {
-          error = new RpcError(
-            'budget_continuation_cleanup_unknown',
-            `模型预算授权失败后，无法确认新任务是否已被领取或取消：${cleanup.message || String(cleanup)}`,
-            true
-          );
-        }
-      }
       if (login === loginGeneration && views.has(id)) rememberView(finishWrite(views.get(id), key, error));
       throw error;
     } finally {
@@ -2101,15 +1999,9 @@ function boot() {
     report(null);
     renderComposer();
     try {
-      const budget = await rpc('model.budget.status', { session_id: id }, scope);
-      let budgetProposal = null;
-      if (budget?.budget_unknown) {
-        budgetProposal = await confirmModelBudget(budget);
-        if (!budgetProposal || login !== loginGeneration || id !== selected || scope !== workspaceId) return;
-      }
       // Never await prompt from inside the polling loop. Approval/cancel/events
       // need separate concurrent HTTP and IPC requests while it is pending.
-      const snapshot = await writeRpc(id, 'session.prompt', { session_id: id, text }, budgetProposal);
+      const snapshot = await writeRpc(id, 'session.prompt', { session_id: id, text });
       if (login !== loginGeneration) return;
       const view = views.get(id);
       if (view) rememberView({ ...applySnapshot(view, snapshot, false, requestedAfter, requestedEpoch), liveText: '' });

@@ -517,7 +517,7 @@ async fn deadline_is_retained_while_waiting_for_original_fence() {
     let reader = host(
         &root,
         HostConfig {
-            call_timeout: Duration::from_millis(40),
+            call_timeout: Some(Duration::from_millis(40)),
             ..config()
         },
         false,

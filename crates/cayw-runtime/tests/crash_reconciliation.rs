@@ -447,14 +447,14 @@ fn open(
             "search.query",
             fixture::arguments(),
         )],
-        max_run_time: BUDGET,
-        max_queue_time: BUDGET,
+        max_run_time: Some(BUDGET),
+        max_queue_time: Some(BUDGET),
         reconciliation_verifier: verifier,
         ..RuntimeConfig::default()
     };
     config.cells.max_yield_time = Duration::from_secs(300);
     config.codemode.timeout = BUDGET;
-    config.host.call_timeout = BUDGET;
+    config.host.call_timeout = Some(BUDGET);
     config.host.external = Some(Arc::new(Service {
         root: root.to_owned(),
         capture,
@@ -513,7 +513,7 @@ impl Server {
         let address = listener.local_addr()?;
         let stop = CancellationToken::new();
         let mut config = ServerConfig::new(TOKEN);
-        config.request_timeout = BUDGET;
+        config.request_timeout = Some(BUDGET);
         let task = tokio::spawn(cayw_ipc::serve(
             listener,
             Arc::new(runtime),
@@ -524,7 +524,7 @@ impl Server {
             address,
             TOKEN,
             ClientConfig {
-                request_timeout: BUDGET,
+                request_timeout: Some(BUDGET),
                 ..ClientConfig::default()
             },
         )

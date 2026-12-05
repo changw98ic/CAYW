@@ -513,9 +513,11 @@ pub struct HostConfig {
     pub max_file_bytes: usize,
     /// Directory listing bound and copied Git metadata entry allowance.
     pub max_list_entries: usize,
-    /// Includes permission waiting and execution. Durable audit writes are awaited
-    /// even after cancellation so a caller cannot mistake an uncommitted result.
-    pub call_timeout: Duration,
+    /// Includes permission waiting and execution. `None` (the default) waits
+    /// until cancellation or completion; the enclosing run deadline still stops
+    /// the call. Durable audit writes are awaited even after cancellation so a
+    /// caller cannot mistake an uncommitted result.
+    pub call_timeout: Option<Duration>,
     /// Absolute application-selected git executable; absent means no git catalog.
     /// Read commands use a sanitized private metadata directory and the held root
     /// in place. Worktree symlinks are not followed; a changed object-store
@@ -581,7 +583,7 @@ impl Default for HostConfig {
             max_calls: 256,
             max_file_bytes: 1024 * 1024,
             max_list_entries: 4096,
-            call_timeout: Duration::from_secs(60),
+            call_timeout: None,
             git_program: None,
             git_writes: None,
             process_timeout: Duration::from_secs(30),
@@ -610,9 +612,10 @@ impl HostConfig {
             || self.max_file_bytes == 0
             || self.max_list_entries == 0
             || self.max_process_output_bytes == 0
-            || self.call_timeout.is_zero()
+            || self.call_timeout.is_some_and(|timeout| {
+                timeout.is_zero() || Instant::now().checked_add(timeout).is_none()
+            })
             || self.process_timeout.is_zero()
-            || Instant::now().checked_add(self.call_timeout).is_none()
             || Instant::now().checked_add(self.process_timeout).is_none()
             || self.max_file_bytes > 64 * 1024 * 1024
             || self.max_list_entries > 100_000
@@ -1361,9 +1364,8 @@ impl Host {
         cancel: CancellationToken,
         service: Option<&dyn ExternalHost>,
     ) -> Result<Value, CapabilityError> {
-        let deadline = Instant::now()
-            .checked_add(self.config.call_timeout)
-            .ok_or_else(|| self.diagnostic(failure("invalid deadline")))?;
+        let deadline =
+            call_deadline(self.config.call_timeout).map_err(|error| self.diagnostic(error))?;
         // Ordinary calls retain ordered permission/audit admission. Frozen reads
         // never need this lane to settle or acknowledge their original ticket.
         let mut lane = Some(tokio::select! { biased;
@@ -1528,9 +1530,8 @@ impl Host {
         cancel: CancellationToken,
     ) -> Result<FrozenReadTicket, CapabilityError> {
         let capability = self.catalog.get("fs.read").expect("filesystem catalog");
-        let deadline = Instant::now()
-            .checked_add(self.config.call_timeout)
-            .ok_or_else(|| self.diagnostic(failure("invalid deadline")))?;
+        let deadline =
+            call_deadline(self.config.call_timeout).map_err(|error| self.diagnostic(error))?;
         let mut call = self
             .admit_owned(capability, Arguments(arguments), cancel, false, deadline)
             .await?;
@@ -1781,6 +1782,18 @@ pub(crate) fn failure(message: impl Into<String>) -> CapabilityError {
 }
 pub(crate) fn io_error(error: io::Error) -> CapabilityError {
     failure(error.to_string())
+}
+/// Internal executors take an absolute deadline. An unconfigured call timeout
+/// means the wait ends only by cancellation or completion, so the sentinel is
+/// far beyond any real run rather than a product limit.
+const UNBOUNDED_WAIT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+pub(crate) fn call_deadline(timeout: Option<Duration>) -> Result<Instant, CapabilityError> {
+    match timeout {
+        Some(timeout) => Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| failure("invalid deadline")),
+        None => Ok(Instant::now() + UNBOUNDED_WAIT),
+    }
 }
 pub(crate) fn check(cancel: &CancellationToken, deadline: Instant) -> Result<(), CapabilityError> {
     if cancel.is_cancelled() {

@@ -243,15 +243,15 @@ fn open_runtime(
             "test.run",
             json!({"profile": "cancel_probe"}),
         )],
-        max_run_time: BUDGET,
-        max_queue_time: BUDGET,
+        max_run_time: Some(BUDGET),
+        max_queue_time: Some(BUDGET),
         reconciliation_verifier: verifier,
         ..RuntimeConfig::default()
     };
     config.host.profiles = profiles;
     config.cells.max_yield_time = Duration::from_secs(30);
     config.codemode.timeout = BUDGET;
-    config.host.call_timeout = BUDGET;
+    config.host.call_timeout = Some(BUDGET);
 
     Runtime::open(
         root.join("session.db"),
@@ -278,7 +278,7 @@ impl TestServer {
         let address = listener.local_addr()?;
         let stop = CancellationToken::new();
         let mut config = ServerConfig::new(TOKEN);
-        config.request_timeout = BUDGET;
+        config.request_timeout = Some(BUDGET);
         let task = tokio::spawn(cayw_ipc::serve(
             listener,
             Arc::new(runtime),
@@ -289,7 +289,7 @@ impl TestServer {
             address,
             TOKEN,
             ClientConfig {
-                request_timeout: BUDGET,
+                request_timeout: Some(BUDGET),
                 ..ClientConfig::default()
             },
         )

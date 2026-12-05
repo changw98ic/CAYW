@@ -50,7 +50,7 @@ impl Provider for FixedUsageProvider {
 fn test_config() -> RuntimeConfig {
     let mut config = RuntimeConfig::default();
     config.codemode.timeout = Duration::from_secs(20);
-    config.max_run_time = Duration::from_secs(30);
+    config.max_run_time = Some(Duration::from_secs(30));
     config.background = Some(BackgroundConfig::default());
     config.host.profiles.insert(
         "bg-f20-worker".into(),

@@ -59,7 +59,7 @@ impl ExternalHost for BlockingService {
 
 fn settings() -> RuntimeConfig {
     RuntimeConfig {
-        max_run_time: Duration::from_secs(15),
+        max_run_time: Some(Duration::from_secs(15)),
         request_policy: Some(RequestPolicy {
             permission_policy_id: "runtime-fixture-policy".into(),
             operations: vec![OperationScope::exact(

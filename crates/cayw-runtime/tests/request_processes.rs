@@ -108,13 +108,13 @@ fn config(mode: &str) -> RuntimeConfig {
     RuntimeConfig {
         max_concurrent_runs: 1,
         max_queued_runs: 1,
-        max_run_time: Duration::from_secs(45),
+        max_run_time: Some(Duration::from_secs(45)),
         codemode: cayw_codemode::Limits {
             timeout: Duration::from_secs(30),
             ..Default::default()
         },
         host: cayw_host::HostConfig {
-            call_timeout: Duration::from_secs(30),
+            call_timeout: Some(Duration::from_secs(30)),
             process_timeout: Duration::from_secs(20),
             profiles: BTreeMap::from([(
                 "project-test".into(),
@@ -855,8 +855,8 @@ async fn revoked_project_keeps_its_slot_until_cleanup_is_recorded_and_recovery_r
 // Removing one selected time clamp cannot pass via a later fallback: the case
 // must settle before that fallback, with an actual started PID and no completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn requested_project_keeps_profile_host_process_and_call_time_limits() {
-    for boundary in ["profile", "process", "call"] {
+async fn requested_project_keeps_profile_and_call_time_limits() {
+    for boundary in ["profile", "call"] {
         let project = Project::new(&format!("project-time-{boundary}"));
         let mut settings = config("wait");
         match boundary {
@@ -868,8 +868,7 @@ async fn requested_project_keeps_profile_host_process_and_call_time_limits() {
                     .unwrap()
                     .timeout = Duration::from_secs(3)
             }
-            "process" => settings.host.process_timeout = Duration::from_secs(3),
-            "call" => settings.host.call_timeout = Duration::from_secs(3),
+            "call" => settings.host.call_timeout = Some(Duration::from_secs(3)),
             _ => unreachable!(),
         }
         let resume = Arc::new(Semaphore::new(0));

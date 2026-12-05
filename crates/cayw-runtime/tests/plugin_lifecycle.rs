@@ -124,7 +124,7 @@ async fn unloading_architecture_plugin_does_not_freeze_unbound_sessions() {
             "process.echo",
             json!({}),
             CancellationToken::new(),
-            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
         )
         .await
         .unwrap();

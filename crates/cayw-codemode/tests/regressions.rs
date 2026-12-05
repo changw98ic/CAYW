@@ -362,6 +362,8 @@ async fn every_host_error_is_bounded_without_losing_settled_status_or_unknown() 
                 Limits {
                     output_bytes: limit,
                     timeout: Duration::from_millis(30),
+                    host_wait: Some(Duration::from_millis(30)),
+                    shutdown_grace: Duration::from_millis(50),
                     ..Limits::default()
                 },
             )

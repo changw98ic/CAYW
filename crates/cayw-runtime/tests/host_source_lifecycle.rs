@@ -103,12 +103,12 @@ impl Case {
             "model":{"provider":"fixture","id":"issue9-lifecycle"},"real_model":false,
             "database":self.root.join("session.db"),"workspace":self.root.join("workspace"),
             "permissions":settings.permissions,"bridge":settings.bridge.as_ref().map(|b|b.binding_snapshot()),
-            "runtime":{"max_run_time_ms":settings.max_run_time.as_millis(),"max_turns":settings.max_turns,
+            "runtime":{"max_run_time_ms":settings.max_run_time.map(|time| time.as_millis()),"max_turns":settings.max_turns,
                 "max_total_tokens":settings.max_total_tokens,"max_capability_calls":settings.max_capability_calls,
                 "max_capability_bytes":settings.max_capability_bytes,"max_history_bytes":settings.max_history_bytes,"max_event_bytes":settings.max_event_bytes},
             "host":{"max_calls":settings.host.max_calls,"max_argument_bytes":settings.host.max_argument_bytes,
                 "max_result_bytes":settings.host.max_result_bytes,"max_total_bytes":settings.host.max_total_bytes,
-                "call_timeout_ms":settings.host.call_timeout.as_millis()},
+                "call_timeout_ms":settings.host.call_timeout.map(|time| time.as_millis())},
             "codemode":{"host_calls":settings.codemode.host_calls,"output_bytes":settings.codemode.output_bytes,
                 "timeout_ms":settings.codemode.timeout.as_millis()},"requests":settings.request_limits
         }));
@@ -176,7 +176,7 @@ impl ReconciliationVerifier for LifecycleReconciliationVerifier {
 fn settings(registry: &Registry) -> RuntimeConfig {
     RuntimeConfig {
         bridge: Some(registry.consumer()),
-        max_run_time: Duration::from_secs(30),
+        max_run_time: Some(Duration::from_secs(30)),
         permissions: vec![
             ScopedPermission::exact(
                 "mcp.call",
@@ -564,7 +564,7 @@ async fn actual_host_call_output_and_runtime_budgets_do_not_reset_between_source
             if kind == "host-calls" {
                 config.host.max_calls = 1;
             } else {
-                config.max_capability_calls = 1;
+                config.max_capability_calls = Some(1);
             }
             config.permissions.push(ScopedPermission::exact(
                 "mcp.discover",
@@ -662,7 +662,7 @@ async fn actual_service_error_is_bound_to_original_call_and_host_deadline_retain
         let script = if kind == "service-error" {
             ADD.to_owned()
         } else {
-            config.host.call_timeout = Duration::from_millis(300);
+            config.host.call_timeout = Some(Duration::from_millis(300));
             WAIT.to_owned()
         };
         let model = Arc::new(Fixed::new(&script));

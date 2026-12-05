@@ -50,6 +50,7 @@ async fn timeout_drops_an_uncooperative_host_future_and_reports_unknown() {
         fixture.clone(),
         Limits {
             timeout: Duration::from_millis(30),
+            host_wait: Some(Duration::from_millis(30)),
             ..Limits::default()
         },
     )

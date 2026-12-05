@@ -483,7 +483,7 @@ async fn per_run_turn_budget_stops_unbounded_continuation() {
     }
     let provider = Scripted::from(vec![response("one"), response("two")]);
     let agent = Agent::new(provider.clone(), model());
-    agent.set_max_turns(2).unwrap();
+    agent.set_max_turns(Some(2)).unwrap();
     agent.set_hooks(Arc::new(KeepGoing)).unwrap();
     let result = agent.prompt(Message::user("start")).await.unwrap();
     assert_eq!(provider.requests.lock().unwrap().len(), 2);

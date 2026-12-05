@@ -581,7 +581,7 @@ test('workbench_dom: usage panel displays session.context_overview tokens, cache
     ledger_settled_tokens: 3000,
     ledger_reserved_tokens: 500,
     ledger_remaining_tokens: 46500,
-    budget_unknown: false,
+    usage_unknown: false,
     cost: { status: 'unknown' },
     cache: { cache_read: 500, cache_write: 200, hit_rate: 0.714 },
     composition: [
@@ -664,7 +664,7 @@ test('workbench_dom: usage panel displays session.context_overview tokens, cache
   assert.ok(text.includes('Tokens 总量: 3500 (输入: 2000, 输出: 1000, 推理: 300)'), 'total tokens card rendered without distortion');
   assert.ok(text.includes('71.4%'), 'cache hit rate rendered');
   assert.ok(text.includes('缓存读取: 500, 缓存写入: 200'), 'cache read and write rendered');
-  assert.ok(text.includes('账本结算: 3000, 预留: 500, 剩余: 46500'), 'ledger tokens rendered');
+  assert.ok(text.includes('账本结算: 3000, 预留: 500, 未知计费: 0, 剩余: 46500'), 'ledger tokens rendered');
   assert.ok(text.includes('费用结算状态: unknown'), 'unpriced usage stays unknown');
   assert.ok(text.includes('请求次数: 5, 对话轮次: 2'), 'request count and turn count rendered');
   assert.ok(text.includes('Token 构成分析'), 'composition breakdown rendered');
@@ -680,7 +680,7 @@ test('workbench_dom: usage panel displays session.context_overview tokens, cache
   assert.ok(emptyText.includes('Tokens 总量: 0 (输入: 0, 输出: 0, 推理: 0)'), 'empty stats render zero tokens');
   assert.ok(emptyText.includes('命中率: 0.0%'), 'empty cache renders 0.0% hit rate');
   assert.ok(emptyText.includes('费用结算状态: unknown'), 'empty cost renders unknown');
-  assert.ok(emptyText.includes('账本结算: 0, 预留: 0, 剩余: 0'), 'empty ledger renders zero amounts');
+  assert.ok(emptyText.includes('账本结算: 0, 预留: 0, 未知计费: 0, 剩余: 不限'), 'a missing limit renders as unlimited, never zero');
 });
 
 test('workbench_dom: tasks panel displays plan, queue, and subagent fleet with stop and steer controls', async t => {

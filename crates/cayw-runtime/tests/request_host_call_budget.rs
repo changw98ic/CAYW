@@ -64,13 +64,13 @@ async fn project_request_and_execution_share_the_existing_host_call_budget() {
     let settings = RuntimeConfig {
         max_concurrent_runs: 1,
         max_queued_runs: 1,
-        max_run_time: Duration::from_secs(45),
+        max_run_time: Some(Duration::from_secs(45)),
         codemode: cayw_codemode::Limits {
             timeout: Duration::from_secs(30),
             ..Default::default()
         },
         host: cayw_host::HostConfig {
-            call_timeout: Duration::from_secs(30),
+            call_timeout: Some(Duration::from_secs(30)),
             process_timeout: Duration::from_secs(20),
             profiles: BTreeMap::from([(
                 "project-test".into(),

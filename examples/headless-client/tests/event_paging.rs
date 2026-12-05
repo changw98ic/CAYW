@@ -11,7 +11,7 @@ const WATCHDOG: Duration = Duration::from_secs(20);
 
 struct TestServerHandler {
     runtime: Arc<Runtime>,
-    request_timeout_ms: u64,
+    request_timeout_ms: Option<u64>,
 }
 
 #[async_trait::async_trait]
@@ -134,7 +134,9 @@ impl Fixture {
         let stop = CancellationToken::new();
         let mut config = ServerConfig::new(TOKEN);
         config.max_frame_bytes = max_frame_bytes;
-        let request_timeout_ms = u64::try_from(config.request_timeout.as_millis()).unwrap();
+        let request_timeout_ms = config
+            .request_timeout
+            .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(0));
         let handler = Arc::new(TestServerHandler {
             runtime: Arc::new(self.runtime.clone()),
             request_timeout_ms,

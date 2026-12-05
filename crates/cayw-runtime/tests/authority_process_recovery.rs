@@ -31,7 +31,7 @@ fn config(root: &Path) -> RuntimeConfig {
     let mut config = RuntimeConfig {
         max_concurrent_runs: 1,
         max_queued_runs: 1,
-        max_run_time: Duration::from_secs(180),
+        max_run_time: Some(Duration::from_secs(180)),
         resources: ResourcePolicy {
             max_declared_memory_bytes: 100,
         },
@@ -51,7 +51,7 @@ fn config(root: &Path) -> RuntimeConfig {
         ..Default::default()
     };
     config.codemode.timeout = Duration::from_secs(120);
-    config.host.call_timeout = Duration::from_secs(120);
+    config.host.call_timeout = Some(Duration::from_secs(120));
     config.host.profiles.insert(
         "tree".into(),
         cayw_host::Profile {

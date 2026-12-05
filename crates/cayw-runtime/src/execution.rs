@@ -76,11 +76,20 @@ impl RunContext {
         if self.cancel.is_cancelled() || cancel.is_cancelled() {
             return Err(RuntimeError::Cancelled);
         }
-        if Instant::now() >= self.scope.deadline() {
+        if self
+            .scope
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(RuntimeError::Budget("time"));
         }
         self.scope.check()?;
-        if self.turns.load(Ordering::Acquire) > self.inner.config.max_turns {
+        if self
+            .inner
+            .config
+            .max_turns
+            .is_some_and(|max_turns| self.turns.load(Ordering::Acquire) > max_turns)
+        {
             return Err(RuntimeError::Budget("turn"));
         }
         if self.unknown.load(Ordering::Acquire) {
@@ -751,7 +760,10 @@ async fn admit(
     task: &TaskLease,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
-    let deadline = tokio::time::Instant::now() + inner.config.max_queue_time;
+    let deadline = inner
+        .config
+        .max_queue_time
+        .map(|time| tokio::time::Instant::now() + time);
     loop {
         let notified = inner.changed.notified();
         if cancel.is_cancelled() {
@@ -768,7 +780,12 @@ async fn admit(
         }
         tokio::select! { biased;
             _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => return Err(RuntimeError::Budget("queue time")),
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Err(RuntimeError::Budget("queue time")),
             _ = notified => {},
             _ = tokio::time::sleep(Duration::from_millis(20)) => {},
         }
@@ -1038,16 +1055,21 @@ async fn execute_with_cells(
     }))?;
     agent.set_execution_mode(cayw_agent::ExecutionMode::Sequential)?;
     agent.set_max_turns(inner.config.max_turns)?;
-    agent.set_stream_options(cayw_ai::StreamOptions {
-        max_tokens: Some(
-            context.scope.token_limit().min(
+    let max_tokens = context
+        .scope
+        .token_limit()
+        .map(|limit| {
+            limit.min(
                 context
                     .selection
                     .model
                     .max_output_tokens
                     .unwrap_or(u64::MAX),
-            ),
-        ),
+            )
+        })
+        .or(context.selection.model.max_output_tokens);
+    agent.set_stream_options(cayw_ai::StreamOptions {
+        max_tokens,
         ..Default::default()
     })?;
     let listener_context = context.clone();
@@ -1066,8 +1088,11 @@ async fn execute_with_cells(
             }
             if serde_json::to_vec(&event).map_err(|e| e.to_string())?.len()
                 > ctx.inner.config.max_event_bytes
-                || ctx.scope.tokens().load(Ordering::Acquire) > ctx.scope.token_limit()
-                || ctx.turns.load(Ordering::Acquire) > ctx.inner.config.max_turns
+                || ctx
+                    .inner
+                    .config
+                    .max_turns
+                    .is_some_and(|max_turns| ctx.turns.load(Ordering::Acquire) > max_turns)
             {
                 ctx.cancel.cancel();
                 agent_cancel.cancel();
@@ -1128,7 +1153,7 @@ async fn execute_with_cells(
     let result = supervise_run(
         run,
         &context.cancel,
-        tokio::time::Instant::from_std(context.scope.deadline()),
+        context.scope.deadline().map(tokio::time::Instant::from_std),
         || async { context.check(&context.cancel) },
         || {
             context.cells_stopping.store(true, Ordering::Release);
@@ -1143,7 +1168,7 @@ async fn execute_with_cells(
 async fn supervise_run<F, C, CF, A>(
     run: F,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
     mut check: C,
     mut abort: A,
 ) -> Result<(), RuntimeError>
@@ -1163,14 +1188,23 @@ where
         tokio::select! { biased;
             result = &mut run => {
                 return match result {
-                    Ok(()) if expired || tokio::time::Instant::now() >= deadline => {
+                    Ok(())
+                        if expired
+                            || deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline) =>
+                    {
                         Err(RuntimeError::Budget("time"))
                     }
                     other => other,
                 };
             }
             _ = cancel.cancelled() => { abort(); return run.await; },
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 abort();
                 return match run.await {
                     Ok(()) => Err(RuntimeError::Budget("time")),
@@ -1232,7 +1266,7 @@ mod tests {
         supervise_run(
             run,
             &CancellationToken::new(),
-            started + Duration::from_secs(10),
+            Some(started + Duration::from_secs(10)),
             || async {
                 checks.set(checks.get() + 1);
                 tokio::time::advance(Duration::from_millis(100)).await;
@@ -1261,7 +1295,7 @@ mod tests {
         supervise_run(
             run,
             &cancel,
-            tokio::time::Instant::now() + Duration::from_secs(10),
+            Some(tokio::time::Instant::now() + Duration::from_secs(10)),
             || async {
                 checks.set(checks.get() + 1);
                 tokio::time::advance(Duration::from_millis(100)).await;
@@ -1294,7 +1328,7 @@ mod tests {
                     Ok(())
                 },
                 &cancel,
-                tokio::time::Instant::now() + Duration::from_secs(10),
+                Some(tokio::time::Instant::now() + Duration::from_secs(10)),
                 || std::future::ready(Err(failure.take().unwrap())),
                 || stopped.cancel(),
             )
@@ -1316,7 +1350,7 @@ mod tests {
                 Ok(())
             },
             &cancel,
-            tokio::time::Instant::now() + Duration::from_secs(10),
+            Some(tokio::time::Instant::now() + Duration::from_secs(10)),
             || async { Err(RuntimeError::Cancelled) },
             || finished.cancel(),
         )

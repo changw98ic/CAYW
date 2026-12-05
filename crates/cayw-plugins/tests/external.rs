@@ -119,7 +119,7 @@ async fn terminal_external_call_freezes_the_original_binding() {
                 "strongflow.describe",
                 json!({"workflow_id":"fixture"}),
                 CancellationToken::new(),
-                Duration::from_secs(20),
+                Some(Duration::from_secs(20)),
             ),
         )
         .await
@@ -444,7 +444,7 @@ async fn actual_process_handshake_and_multiple_paired_requests() {
                     "fixture.echo",
                     json!({"n":n}),
                     CancellationToken::new(),
-                    Duration::from_secs(3)
+                    Some(Duration::from_secs(3))
                 )
                 .await
                 .unwrap(),
@@ -463,7 +463,7 @@ async fn external_data_cannot_approve_or_expand_grants() {
                 "fixture.echo",
                 json!({"approved":true,"capabilities":["danger"]}),
                 CancellationToken::new(),
-                Duration::from_secs(3)
+                Some(Duration::from_secs(3))
             )
             .await
             .unwrap()["approved"],
@@ -476,7 +476,7 @@ async fn external_data_cannot_approve_or_expand_grants() {
                 "danger",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(1)
+                Some(Duration::from_secs(1))
             )
             .await,
         Err(PluginError::Denied(_))
@@ -497,7 +497,7 @@ async fn external_data_cannot_approve_or_expand_grants() {
                 "fixture.echo",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(1)
+                Some(Duration::from_secs(1))
             )
             .await,
         Err(PluginError::Denied(_))
@@ -566,7 +566,7 @@ async fn wrong_request_id_crash_oversize_and_forged_envelope_are_terminal() {
                 "fixture.echo",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(3),
+                Some(Duration::from_secs(3)),
             )
             .await
             .unwrap_err();
@@ -577,7 +577,7 @@ async fn wrong_request_id_crash_oversize_and_forged_envelope_are_terminal() {
                 "fixture.echo",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(3),
+                Some(Duration::from_secs(3)),
             )
             .await;
         assert!(
@@ -597,7 +597,7 @@ async fn external_known_failure_is_retained_and_process_can_continue() {
                 "fixture.echo",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(3),
+                Some(Duration::from_secs(3)),
             )
             .await
             .unwrap_err();
@@ -622,7 +622,7 @@ async fn stderr_and_lifetime_stdout_budgets_are_enforced() {
             "fixture.echo",
             json!({}),
             CancellationToken::new(),
-            Duration::from_secs(3),
+            Some(Duration::from_secs(3)),
         )
         .await
         .unwrap_err();
@@ -643,7 +643,7 @@ async fn stderr_and_lifetime_stdout_budgets_are_enforced() {
                 "fixture.echo",
                 json!({"value":"x".repeat(500)}),
                 CancellationToken::new(),
-                Duration::from_secs(3),
+                Some(Duration::from_secs(3)),
             )
             .await;
         if result.is_err() {
@@ -670,7 +670,7 @@ async fn own_process_timeout_is_terminal() {
                 "fixture.echo",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(3)
+                Some(Duration::from_secs(3))
             )
             .await,
         Err(PluginError::Timeout)
@@ -682,7 +682,7 @@ async fn own_process_timeout_is_terminal() {
                 "fixture.echo",
                 json!({}),
                 CancellationToken::new(),
-                Duration::from_secs(1)
+                Some(Duration::from_secs(1))
             )
             .await,
         Err(PluginError::Unavailable(_))
@@ -730,9 +730,9 @@ async fn cancellation_unload_and_drop_kill_actual_running_process() {
                         json!({"started":started}),
                         cancel,
                         if action == "registry_timeout" {
-                            Duration::from_millis(500)
+                            Some(Duration::from_millis(500))
                         } else {
-                            Duration::from_secs(20)
+                            Some(Duration::from_secs(20))
                         },
                     )
                     .await
@@ -757,7 +757,7 @@ async fn cancellation_unload_and_drop_kill_actual_running_process() {
                             "fixture.echo",
                             json!({}),
                             CancellationToken::new(),
-                            Duration::from_secs(1),
+                            Some(Duration::from_secs(1),)
                         )
                         .await,
                     Err(PluginError::NotFound(_))
@@ -804,7 +804,7 @@ async fn unix_unload_kills_process_group_including_descendant() {
             "fixture.echo",
             json!({}),
             CancellationToken::new(),
-            Duration::from_secs(3),
+            Some(Duration::from_secs(3)),
         )
         .await
         .unwrap();

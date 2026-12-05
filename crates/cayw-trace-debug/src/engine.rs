@@ -890,7 +890,7 @@ fn replay_limits(calls: usize) -> Limits {
         memory_bytes: 16 * 1024 * 1024,
         instruction_budget: 100_000,
         timeout: Duration::from_secs(5),
-        host_wait: Duration::from_secs(5),
+        host_wait: Some(Duration::from_secs(5)),
         shutdown_grace: Duration::from_secs(2),
         host_calls: calls.saturating_add(1).max(1),
         output_bytes: 1024 * 1024,

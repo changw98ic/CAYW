@@ -718,7 +718,7 @@ fn host_config(codeintel: Option<SymbolVersionBridge>) -> HostConfig {
         max_calls: 4096,
         max_file_bytes: MAX_FILE_BYTES,
         max_list_entries: 1,
-        call_timeout: Duration::from_secs(60),
+        call_timeout: Some(Duration::from_secs(60)),
         data: None,
         workspace: None,
         codeintel,

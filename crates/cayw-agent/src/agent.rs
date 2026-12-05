@@ -31,7 +31,7 @@ struct Runtime {
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     execution: ExecutionMode,
-    max_turns: usize,
+    max_turns: Option<usize>,
     hooks: Arc<dyn AgentHooks>,
     tool_argument_limit: Option<ToolArgumentLimit>,
 }
@@ -215,7 +215,7 @@ impl Agent {
                     steering_mode: QueueMode::OneAtATime,
                     follow_up_mode: QueueMode::OneAtATime,
                     execution: ExecutionMode::Parallel,
-                    max_turns: 64,
+                    max_turns: None,
                     hooks: Arc::new(NoHooks),
                     tool_argument_limit: None,
                 }),
@@ -312,8 +312,10 @@ impl Agent {
             Ok(())
         })
     }
-    pub fn set_max_turns(&self, max_turns: usize) -> Result<(), AgentError> {
-        if max_turns == 0 {
+    /// Applies the optional host-configured turn limit. The Agent itself
+    /// imposes no product limit by default.
+    pub fn set_max_turns(&self, max_turns: Option<usize>) -> Result<(), AgentError> {
+        if max_turns == Some(0) {
             return Err(AgentError::InvalidConfiguration(
                 "max_turns must be positive".into(),
             ));
@@ -571,7 +573,7 @@ impl Agent {
         mut pending: PendingMessages,
         hooks: Arc<dyn AgentHooks>,
         execution: ExecutionMode,
-        max_turns: usize,
+        max_turns: Option<usize>,
         cancel: CancellationToken,
     ) -> RunResult {
         let tool_argument_limit = lock(&self.shared.runtime).tool_argument_limit;
@@ -604,7 +606,7 @@ impl Agent {
                     "Input contains unresolved tool effects; reconcile history before continuing"
                         .into(),
                 )
-            } else if turn_number > max_turns {
+            } else if let Some(max_turns) = max_turns.filter(|limit| turn_number > *limit) {
                 Err(format!("Agent reached max_turns ({max_turns})"))
             } else if cancel.is_cancelled() {
                 Err("Agent run cancelled".into())

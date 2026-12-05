@@ -1080,7 +1080,7 @@ fn profile_spec(
         args,
         env: profile.env.clone(),
         cwd: host.root.try_clone().map_err(io_error)?.into_std_file(),
-        timeout: profile.timeout.min(host.config.process_timeout),
+        timeout: profile.timeout,
         max_output_bytes: profile
             .max_output_bytes
             .min(host.config.max_process_output_bytes),
@@ -1458,6 +1458,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn explicit_profile_timeout_is_not_clamped_to_the_internal_probe_timeout() {
+        let root = Tree::new();
+        let config = HostConfig {
+            process_timeout: Duration::from_secs(30),
+            profiles: BTreeMap::from([(
+                "slow".into(),
+                crate::Profile {
+                    kind: ProfileKind::Test,
+                    program: "/usr/bin/true".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(120),
+                    max_output_bytes: 4096,
+                    allow_filter: false,
+                    io: cayw_device::ProcessIo::Pipes,
+                },
+            )]),
+            ..Default::default()
+        };
+        let host = Host::new(&root.0, Arc::new(Boundary), Arc::new(Boundary), config).unwrap();
+        let spec = profile_spec(&host, "test.run", &json!({"profile":"slow"})).unwrap();
+        assert_eq!(spec.timeout, Duration::from_secs(120));
     }
     // Only the macOS-only Git read tests below use this helper.
     #[cfg(target_os = "macos")]

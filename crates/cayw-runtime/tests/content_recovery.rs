@@ -69,7 +69,7 @@ fn open(
         ],
         max_concurrent_runs: 1,
         max_queued_runs: 2,
-        max_run_time: Duration::from_secs(120),
+        max_run_time: Some(Duration::from_secs(120)),
         reconciliation_verifier: verifier,
         ..Default::default()
     };

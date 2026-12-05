@@ -86,13 +86,13 @@ fn profile(program: impl Into<PathBuf>, args: &[String]) -> Profile {
 }
 fn runtime_config(profile: Profile, permissions: Vec<ScopedPermission>) -> RuntimeConfig {
     RuntimeConfig {
-        max_run_time: Duration::from_secs(15),
+        max_run_time: Some(Duration::from_secs(15)),
         codemode: cayw_codemode::Limits {
             timeout: Duration::from_secs(10),
             ..Default::default()
         },
         host: cayw_host::HostConfig {
-            call_timeout: Duration::from_secs(10),
+            call_timeout: Some(Duration::from_secs(10)),
             terminal_handoffs: Some(TerminalConfig {
                 profiles: BTreeMap::from([("terminal".into(), profile)]),
                 limits: limits(),

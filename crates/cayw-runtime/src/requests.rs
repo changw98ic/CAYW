@@ -143,7 +143,7 @@ fn service_policy_id(inner: &Inner, base_policy: &str) -> Result<String, Runtime
             "shared_total_tokens": config.shared_total_tokens,
             "max_calls": config.max_calls,
             "max_output_bytes": config.max_output_bytes,
-            "max_time_ns": config.max_time.as_nanos().to_string(),
+            "max_time_ns": config.max_time.map(|time| time.as_nanos().to_string()),
             "permissions": permission_list(&config.permissions),
         })
     });
@@ -181,8 +181,8 @@ fn service_policy_id(inner: &Inner, base_policy: &str) -> Result<String, Runtime
             "max_prompt_bytes": runtime.max_prompt_bytes,
             "max_total_tokens": runtime.max_total_tokens,
             "max_turns": runtime.max_turns,
-            "max_run_time_ns": runtime.max_run_time.as_nanos().to_string(),
-            "max_queue_time_ns": runtime.max_queue_time.as_nanos().to_string(),
+            "max_run_time_ns": runtime.max_run_time.map(|time| time.as_nanos().to_string()),
+            "max_queue_time_ns": runtime.max_queue_time.map(|time| time.as_nanos().to_string()),
             "max_capability_calls": runtime.max_capability_calls,
             "max_capability_bytes": runtime.max_capability_bytes,
             "grant_lifetime_ns": runtime.grant_lifetime.as_nanos().to_string(),

@@ -542,7 +542,7 @@ async fn cpu_loop_and_pending_host_call_use_their_own_deadlines() {
     let (host, code) = mode(Limits {
         instruction_budget: u64::MAX,
         timeout: Duration::from_secs(1),
-        host_wait: Duration::from_secs(1),
+        host_wait: Some(Duration::from_secs(1)),
         shutdown_grace: Duration::from_millis(100),
         ..Limits::default()
     });
@@ -1195,7 +1195,7 @@ async fn agent_keeps_unknown_when_host_wait_times_out_for_a_started_host_call() 
             // under loaded macOS CI. The started Host wait is bounded separately
             // by host_wait, which expires while hang remains pending.
             timeout: Duration::from_secs(1),
-            host_wait: Duration::from_millis(300),
+            host_wait: Some(Duration::from_millis(300)),
             shutdown_grace: Duration::from_millis(100),
             ..Limits::default()
         },

@@ -117,10 +117,11 @@ pub struct Limits {
     /// remaining calculation time.
     pub timeout: Duration,
     /// Maximum time for one awaited Host call or cell Store/Load wait, including
-    /// permission waits. Cancellation and the enclosing Host/task deadlines
+    /// permission waits. `None` (the default) waits until cancellation or the
+    /// enclosing run deadline. Cancellation and the enclosing Host/task deadlines
     /// still apply. A started call may additionally use `shutdown_grace` to
     /// settle its original result.
-    pub host_wait: Duration,
+    pub host_wait: Option<Duration>,
     /// Additional time to poll the same started Host or cell service future
     /// after cancellation or timeout. No new call is dispatched during this
     /// interval. Must be positive and leave room for the agent's one-second
@@ -139,7 +140,7 @@ impl Default for Limits {
             memory_bytes: 16 * 1024 * 1024,
             instruction_budget: 100_000,
             timeout: Duration::from_secs(5),
-            host_wait: Duration::from_secs(60),
+            host_wait: None,
             shutdown_grace: Duration::from_secs(2),
             host_calls: 64,
             output_bytes: 1024 * 1024,
@@ -254,16 +255,19 @@ impl CodeMode {
     /// Captures an advertised catalog; its schemas cannot load external references.
     /// Catalog membership never grants permission to execute a capability.
     pub fn new(host: Arc<dyn CapabilityHost>, limits: Limits) -> Result<Self, CodeModeError> {
+        let host_wait_invalid = limits.host_wait.is_some_and(|host_wait| {
+            host_wait.is_zero()
+                || host_wait > Duration::from_secs(3600)
+                || Instant::now().checked_add(host_wait).is_none()
+        });
         if limits.memory_bytes == 0
             || limits.instruction_budget == 0
             || limits.timeout.is_zero()
-            || limits.host_wait.is_zero()
-            || limits.host_wait > Duration::from_secs(3600)
+            || host_wait_invalid
             || limits.shutdown_grace.is_zero()
             || limits.host_calls == 0
             || limits.output_bytes == 0
             || Instant::now().checked_add(limits.timeout).is_none()
-            || Instant::now().checked_add(limits.host_wait).is_none()
             || limits
                 .shutdown_grace
                 .checked_add(Duration::from_secs(1))
@@ -272,7 +276,7 @@ impl CodeMode {
         {
             return Err(CodeModeError::empty(
                 ErrorKind::InvalidLimits,
-                "Every limit must be non-zero; Host wait is at most one hour; deadlines and shutdown grace plus the agent margin must fit an Instant",
+                "Every limit must be non-zero; a configured Host wait is at most one hour; deadlines and shutdown grace plus the agent margin must fit an Instant",
                 limits.output_bytes,
             ));
         }

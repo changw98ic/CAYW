@@ -182,7 +182,7 @@ impl IpcEndpoint {
             self.token.clone(),
             ClientConfig {
                 max_in_flight: 1,
-                request_timeout: budget.saturating_add(Duration::from_secs(1)),
+                request_timeout: Some(budget.saturating_add(Duration::from_secs(1))),
                 ..Default::default()
             },
         )

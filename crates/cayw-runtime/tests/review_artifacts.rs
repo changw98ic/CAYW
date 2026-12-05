@@ -92,7 +92,7 @@ where
     std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
     let mut config = RuntimeConfig {
         max_concurrent_runs: 4,
-        max_run_time: WATCHDOG,
+        max_run_time: Some(WATCHDOG),
         permissions,
         ..Default::default()
     };
@@ -352,7 +352,7 @@ async fn rt01_tool_invoke_real_host_unknown_outcome_blocks_session() {
     );
     let runtime = open_runtime_with_config(&temp, vec![permission], |cfg| {
         cfg.max_concurrent_runs = 4;
-        cfg.max_run_time = WATCHDOG;
+        cfg.max_run_time = Some(WATCHDOG);
         cfg.host.max_result_bytes = 10;
         cfg.artifact_reconciliation_verifier = Some(Arc::new(TestReconciliationVerifier));
     });
@@ -509,7 +509,7 @@ async fn rt01_peer_reconciliation_unblocks_original_runtime_and_new_unknown_rebl
         "expected_sha256": format!("{:x}", Sha256::digest(b"first original effect")),
     });
     let mut config = RuntimeConfig {
-        max_run_time: WATCHDOG,
+        max_run_time: Some(WATCHDOG),
         permissions: vec![
             ScopedPermission::exact("fs.write", first_arguments.clone()),
             ScopedPermission::exact("fs.write", second_arguments.clone()),

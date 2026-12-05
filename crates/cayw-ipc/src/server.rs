@@ -262,7 +262,7 @@ fn call_handler(
     let request_timeout = if persistent_prompt(&request.method, &request.params) {
         config.prompt_timeout
     } else {
-        Some(config.request_timeout)
+        config.request_timeout
     };
     let deadline = request_timeout.map(|timeout| Instant::now() + timeout);
     let grace = config.cancellation_grace;

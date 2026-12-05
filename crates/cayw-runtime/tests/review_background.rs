@@ -51,7 +51,7 @@ impl Provider for Script {
 fn base_config(max_retained_finished: usize) -> RuntimeConfig {
     let mut config = RuntimeConfig::default();
     config.codemode.timeout = Duration::from_secs(20);
-    config.max_run_time = Duration::from_secs(30);
+    config.max_run_time = Some(Duration::from_secs(30));
     config.background = Some(BackgroundConfig {
         max_retained_finished,
         ..Default::default()

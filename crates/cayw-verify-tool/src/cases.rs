@@ -235,7 +235,7 @@ cayw.call("fs.write", {{path = "after.txt", content = "must not be written"}})
             }
             Self::HostTimeout => {
                 limits.instruction_budget = u64::MAX;
-                limits.host_wait = std::time::Duration::from_secs(1);
+                limits.host_wait = Some(std::time::Duration::from_secs(1));
             }
             _ => {}
         }

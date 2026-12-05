@@ -256,7 +256,7 @@ fn request_input(operation: &str, arguments: Value) -> RequestInput {
 }
 fn settings(project: &Project) -> RuntimeConfig {
     let mut config = RuntimeConfig {
-        max_run_time: Duration::from_secs(45),
+        max_run_time: Some(Duration::from_secs(45)),
         ..Default::default()
     };
     for name in [PROFILE, OTHER_PROFILE] {

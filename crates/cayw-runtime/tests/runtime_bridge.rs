@@ -215,7 +215,7 @@ fn setup() -> tempfile::TempDir {
 fn config(registry: &Registry) -> RuntimeConfig {
     RuntimeConfig {
         bridge: Some(registry.consumer()),
-        max_run_time: Duration::from_secs(15),
+        max_run_time: Some(Duration::from_secs(15)),
         ..Default::default()
     }
 }

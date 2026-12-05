@@ -115,7 +115,7 @@ pub fn limits_json(limits: &Limits) -> Value {
         "memory_bytes":limits.memory_bytes,
         "instruction_checkpoint_budget":limits.instruction_budget,
         "timeout_ns":u64::try_from(limits.timeout.as_nanos()).unwrap_or(u64::MAX),
-        "host_wait_ns":u64::try_from(limits.host_wait.as_nanos()).unwrap_or(u64::MAX),
+        "host_wait_ns":limits.host_wait.map(|wait| u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)),
         "shutdown_grace_ns":u64::try_from(limits.shutdown_grace.as_nanos()).unwrap_or(u64::MAX),
         "host_calls":limits.host_calls,
         "output_bytes":limits.output_bytes,
@@ -132,7 +132,7 @@ pub fn config_json(case: Case) -> Value {
             "max_calls":host.max_calls,
             "max_file_bytes":host.max_file_bytes,
             "max_list_entries":host.max_list_entries,
-            "call_timeout_ns":u64::try_from(host.call_timeout.as_nanos()).unwrap_or(u64::MAX),
+            "call_timeout_ns":host.call_timeout.map(|timeout| u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX)),
             "process_timeout_ns":u64::try_from(host.process_timeout.as_nanos()).unwrap_or(u64::MAX),
             "max_process_output_bytes":host.max_process_output_bytes,
             "data":host.data.map(|limits| json!({
@@ -1239,13 +1239,13 @@ mod tests {
     #[test]
     fn configuration_records_host_wait_separately_from_active_timeout() {
         let host = Case::HostTimeout.limits();
-        assert_eq!(host.host_wait, std::time::Duration::from_secs(1));
+        assert_eq!(host.host_wait, Some(std::time::Duration::from_secs(1)));
         assert_eq!(host.timeout, std::time::Duration::from_secs(5));
         let recorded = config_json(Case::HostTimeout)["codemode"].clone();
         assert_eq!(recorded["host_wait_ns"], json!(1_000_000_000_u64));
         assert_eq!(recorded["timeout_ns"], json!(5_000_000_000_u64));
         let active = config_json(Case::ActiveTimeout)["codemode"].clone();
-        assert_eq!(active["host_wait_ns"], json!(60_000_000_000_u64));
+        assert!(active["host_wait_ns"].is_null());
         assert_eq!(active["timeout_ns"], json!(1_000_000_000_u64));
     }
 

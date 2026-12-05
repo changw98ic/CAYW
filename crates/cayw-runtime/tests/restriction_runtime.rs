@@ -73,7 +73,7 @@ async fn caught_known_error_can_continue_through_real_host_with_user_globals_and
         return cayw.call('fs.write', {path='result.txt', content='42'})
     "#;
     let config = RuntimeConfig {
-        max_run_time: Duration::from_secs(10),
+        max_run_time: Some(Duration::from_secs(10)),
         permissions: vec![
             ScopedPermission::exact("fs.read", json!({"path":"missing.txt"})),
             ScopedPermission::exact("fs.write", json!({"path":"result.txt","content":"42"})),
@@ -131,7 +131,7 @@ async fn caught_host_call_budget_cannot_complete_the_runtime_task() {
         return 'must not complete after the Host call budget was exhausted'
     "#;
     let mut config = RuntimeConfig {
-        max_run_time: Duration::from_secs(10),
+        max_run_time: Some(Duration::from_secs(10)),
         permissions: vec![
             ScopedPermission::exact("fs.read", json!({"path":"source.txt"})),
             ScopedPermission::exact(
@@ -176,7 +176,7 @@ async fn caught_cell_output_budget_stops_the_runtime_task() {
         cayw.call('fs.write', {path='blocked.txt', content='must not exist'})
     "#;
     let mut config = RuntimeConfig {
-        max_run_time: Duration::from_secs(10),
+        max_run_time: Some(Duration::from_secs(10)),
         permissions: vec![ScopedPermission::exact(
             "fs.write",
             json!({"path":"blocked.txt","content":"must not exist"}),
@@ -234,7 +234,7 @@ async fn nested_protected_coroutine_cannot_hide_unknown_or_allow_another_effect(
         return 'must not complete after an unknown effect'
     "#;
     let mut config = RuntimeConfig {
-        max_run_time: Duration::from_secs(10),
+        max_run_time: Some(Duration::from_secs(10)),
         permissions: vec![
             ScopedPermission::exact("search.query", json!({"query":"synthetic unknown"})),
             ScopedPermission::exact(
@@ -289,8 +289,8 @@ async fn caught_runtime_call_budget_cannot_complete_or_write_another_effect() {
         return 'must not complete after the budget was exhausted'
     "#;
     let config = RuntimeConfig {
-        max_run_time: Duration::from_secs(10),
-        max_capability_calls: 1,
+        max_run_time: Some(Duration::from_secs(10)),
+        max_capability_calls: Some(1),
         permissions: vec![
             ScopedPermission::exact("fs.read", json!({"path":"source.txt"})),
             ScopedPermission::exact(

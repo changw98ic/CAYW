@@ -111,8 +111,8 @@ fn harness() -> Harness {
         RuntimeConfig {
             max_concurrent_runs: 1,
             max_queued_runs: 4,
-            max_queue_time: Duration::from_secs(10),
-            max_run_time: Duration::from_secs(30),
+            max_queue_time: Some(Duration::from_secs(10)),
+            max_run_time: Some(Duration::from_secs(30)),
             ..Default::default()
         },
     )

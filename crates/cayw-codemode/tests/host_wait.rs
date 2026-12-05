@@ -66,6 +66,45 @@ async fn release_after_calculation_budget(host: &WaitingHost) {
 }
 
 #[tokio::test]
+async fn absent_host_wait_keeps_waiting_for_the_slow_host_reply() {
+    assert_eq!(Limits::default().host_wait, None);
+    let host = WaitingHost::new();
+    let mode = CodeMode::new(
+        host.clone(),
+        Limits {
+            timeout: Duration::from_secs(120),
+            instruction_budget: u64::MAX,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let execution = tokio::spawn(async move {
+        mode.execute("return cayw.call('reply',{})", CancellationToken::new())
+            .await
+    });
+    host.entered
+        .acquire()
+        .await
+        .expect("the actual Host call must start")
+        .forget();
+    // The Host stays provably inside its call while the harness waits longer
+    // than a short implicit wait would allow. Only the reply releases it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !execution.is_finished(),
+        "an absent Host wait must not stop the started call"
+    );
+    host.release.add_permits(1);
+    let report = execution
+        .await
+        .unwrap()
+        .expect("the delayed reply must be accepted");
+    assert_eq!(report.return_value, json!({"answer":"accepted"}));
+    assert_eq!(report.calls.len(), 1);
+    assert_eq!(report.calls[0].status, CallStatus::Succeeded);
+}
+
+#[tokio::test]
 async fn two_host_waits_do_not_spend_the_vm_calculation_budget() {
     let host = WaitingHost::new();
     let mode = CodeMode::new(host.clone(), limits()).unwrap();

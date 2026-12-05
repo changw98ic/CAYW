@@ -63,7 +63,8 @@ pub struct ServerConfig {
     pub max_frame_bytes: usize,
     /// Simultaneously executing handler futures per connection; extra calls receive `busy`.
     pub max_in_flight: usize,
-    pub request_timeout: Duration,
+    /// `None` waits until the handler completes or the connection closes.
+    pub request_timeout: Option<Duration>,
     /// Persistent prompt methods have no server deadline by default. Their
     /// callers own the execution deadline; cancellation still settles them.
     pub prompt_timeout: Option<Duration>,
@@ -87,7 +88,7 @@ impl ServerConfig {
             token: token.into(),
             max_frame_bytes: 1024 * 1024,
             max_in_flight: 64,
-            request_timeout: Duration::from_secs(30),
+            request_timeout: None,
             prompt_timeout: None,
             max_connections: 128,
             max_requests_per_connection: 65_536,
@@ -107,7 +108,6 @@ impl ServerConfig {
             self.response_queue_capacity,
         ];
         let durations = [
-            self.request_timeout,
             self.handshake_timeout,
             self.frame_timeout,
             self.write_timeout,
@@ -122,6 +122,9 @@ impl ServerConfig {
                 .iter()
                 .any(|&value| value == 0 || value > Semaphore::MAX_PERMITS)
             || durations.iter().any(|&value| !valid_duration(value))
+            || self
+                .request_timeout
+                .is_some_and(|value| !valid_duration(value))
             || self
                 .prompt_timeout
                 .is_some_and(|value| !valid_duration(value))
@@ -176,7 +179,8 @@ pub struct ClientConfig {
     pub write_queue_capacity: usize,
     /// Bounds TCP connection and the entire hello exchange together.
     pub connect_timeout: Duration,
-    pub request_timeout: Duration,
+    /// `None` waits until the server responds or the connection closes.
+    pub request_timeout: Option<Duration>,
     pub write_timeout: Duration,
 }
 
@@ -189,7 +193,7 @@ impl Default for ClientConfig {
             max_id_bytes: 128,
             write_queue_capacity: 64,
             connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(30),
+            request_timeout: None,
             write_timeout: Duration::from_secs(5),
         }
     }
@@ -198,11 +202,7 @@ impl Default for ClientConfig {
 impl ClientConfig {
     pub(crate) fn validate(&self) -> Result<(), ClientError> {
         let counts = [self.max_in_flight, self.write_queue_capacity];
-        let durations = [
-            self.connect_timeout,
-            self.request_timeout,
-            self.write_timeout,
-        ];
+        let durations = [self.connect_timeout, self.write_timeout];
         if !valid_frame_limit(self.max_frame_bytes)
             || self.max_requests_per_connection < 2
             || self.max_id_bytes == 0
@@ -211,6 +211,9 @@ impl ClientConfig {
                 .iter()
                 .any(|&value| value == 0 || value > Semaphore::MAX_PERMITS)
             || durations.iter().any(|&value| !valid_duration(value))
+            || self
+                .request_timeout
+                .is_some_and(|value| !valid_duration(value))
         {
             return Err(ClientError::known(
                 "invalid_config",

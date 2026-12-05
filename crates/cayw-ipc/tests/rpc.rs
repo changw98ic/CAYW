@@ -180,7 +180,7 @@ async fn signalled(semaphore: &Semaphore) {
 
 fn config() -> ServerConfig {
     ServerConfig {
-        request_timeout: Duration::from_secs(5),
+        request_timeout: Some(Duration::from_secs(5)),
         ..ServerConfig::new(TOKEN)
     }
 }
@@ -520,7 +520,7 @@ async fn client_timeout_reports_unknown_and_cancels_remote_work() {
         server.addr,
         TOKEN,
         ClientConfig {
-            request_timeout: Duration::from_millis(100),
+            request_timeout: Some(Duration::from_millis(100)),
             ..ClientConfig::default()
         },
     )
@@ -539,7 +539,7 @@ async fn client_timeout_reports_unknown_and_cancels_remote_work() {
 #[tokio::test]
 async fn server_timeout_and_oversized_response_report_unknown_outcome() {
     let server = Server::start(ServerConfig {
-        request_timeout: Duration::from_millis(100),
+        request_timeout: Some(Duration::from_millis(100)),
         max_frame_bytes: 512,
         ..config()
     })
@@ -759,7 +759,7 @@ async fn local_validation_and_configuration_reject_invalid_limits_without_secret
         server.addr,
         TOKEN,
         ClientConfig {
-            request_timeout: Duration::ZERO,
+            request_timeout: Some(Duration::ZERO),
             ..ClientConfig::default()
         },
     )
@@ -1061,7 +1061,7 @@ async fn client_write_timeout_closes_socket_without_replaying() {
         ClientConfig {
             max_frame_bytes: 64 * 1024 * 1024,
             write_timeout: Duration::from_millis(100),
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..ClientConfig::default()
         },
     )
@@ -1107,7 +1107,7 @@ async fn missing_cancellation_acknowledgment_expires_even_after_original_respons
         addr,
         TOKEN,
         ClientConfig {
-            request_timeout: Duration::from_millis(250),
+            request_timeout: Some(Duration::from_millis(250)),
             ..ClientConfig::default()
         },
     )

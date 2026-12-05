@@ -456,15 +456,25 @@ async fn open_workspace(
     let pi_compat = headless.pi_compat().cloned();
     let pi_enabled = pi_compat.as_ref().is_some_and(|config| config.enabled);
     let mut config = headless.into_runtime_config()?;
-    let request_timeout = config
-        .max_run_time
-        .checked_add(Duration::from_secs(60))
-        .ok_or("workspace request timeout calculation overflowed")?;
-    let request_timeout_ms = u64::try_from(request_timeout.as_millis())
-        .map_err(|_| "workspace request timeout exceeds u64")?;
-    if request_timeout.is_zero() || request_timeout_ms == 0 {
-        return Err("workspace request timeout must be positive".into());
-    }
+    let request_timeout = match config.max_run_time {
+        Some(max_run_time) => Some(
+            max_run_time
+                .checked_add(Duration::from_secs(60))
+                .ok_or("workspace request timeout calculation overflowed")?,
+        ),
+        None => None,
+    };
+    let request_timeout_ms = match request_timeout {
+        Some(request_timeout) => {
+            let timeout_ms = u64::try_from(request_timeout.as_millis())
+                .map_err(|_| "workspace request timeout exceeds u64")?;
+            if request_timeout.is_zero() || timeout_ms == 0 {
+                return Err("workspace request timeout must be positive".into());
+            }
+            Some(timeout_ms)
+        }
+        None => None,
+    };
     let (provider, model): (Arc<dyn Provider>, Model) = if let Some(selected) = selected {
         let configured = selected.build()?;
         (configured.provider, configured.model)
