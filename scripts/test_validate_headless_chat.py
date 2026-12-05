@@ -34,12 +34,15 @@ class EvidenceTests(unittest.TestCase):
                     connection.append(raw.decode())
                     method = frame['method']
                     params = frame['params']
-                    response = {'version': 1, 'id': frame['id']}
-                    if frame['version'] != 1:
+                    response = {'version': validation.IPC_VERSION, 'id': frame['id']}
+                    if frame['version'] != validation.IPC_VERSION:
                         code = 'unsupported_version'
                     elif method == 'hello' and params['token'] == 'synthetic-token':
                         authenticated = True
-                        response['result'] = {'authenticated': True}
+                        response['result'] = {'version': validation.IPC_VERSION, 'max_frame_bytes': 4096}
+                        code = None
+                    elif method == 'session.get' and authenticated and 'actor' not in params:
+                        response['result'] = {'id': params['session_id'], 'cursor': 0}
                         code = None
                     elif method == 'hello':
                         code = 'unauthorized'
@@ -95,13 +98,17 @@ class EvidenceTests(unittest.TestCase):
                         sent.append(row['utf8'])
                     else:
                         request = pending.pop(frame['id'])
+                        # The raw response is recorded before the caller validates hello.
+                        self.assertEqual(row['authenticated_by'], auth)
                         if request['method'] == 'hello' and 'result' in frame:
                             auth = frame['id']
-                        self.assertEqual(row['authenticated_by'], auth)
                 self.assertFalse(pending)
             self.assertEqual(sorted(sent), sorted(raw for connection in received for raw in connection))
             checks = json.loads((directory / 'ipc-boundaries.json').read_text())
-            self.assertEqual(len(checks), 7)
+            self.assertEqual({check['check'] for check in checks}, {
+                'unauthenticated_session_read', 'wrong_token', 'unknown_version',
+                'unknown_parameter', 'future_cursor', 'page_out_of_bounds', 'unknown_method',
+            })
             self.assertTrue(all(check['frames'] in [p.name for p in files] for check in checks))
 
     def test_process_observations_save_only_owned_children_with_raw_exit_status(self):
@@ -289,13 +296,13 @@ class EvidenceTests(unittest.TestCase):
                     for raw in self.rfile:
                         frame = json.loads(raw)
                         if frame['method'] == 'hello':
-                            value = {'authenticated': True}
+                            value = {'version': validation.IPC_VERSION, 'max_frame_bytes': 4096}
                         elif frame['method'] == 'task.enqueue':
                             value = task
                         else:
                             state['running'] = True
                             continue
-                        self.wfile.write(json.dumps({'version': 1, 'id': frame['id'],
+                        self.wfile.write(json.dumps({'version': validation.IPC_VERSION, 'id': frame['id'],
                                                      'result': value}).encode() + b'\n')
                         self.wfile.flush()
                     state['cancelled'] = True
@@ -442,6 +449,7 @@ class EvidenceTests(unittest.TestCase):
             try:
                 body = {'model': validation.ROUTE, 'stream': True,
                         'stream_options': {'include_usage': True},
+                        'tools': [{'type': 'function', 'function': {'name': 'execute_code'}}],
                         'messages': [{'role': 'user', 'content': 'CASE:round1 synthetic file task'}]}
                 connection.request('POST', '/v1/chat/completions', json.dumps(body),
                                    {'Authorization': 'Bearer offline-http-fixture'})

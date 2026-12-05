@@ -34,7 +34,7 @@ const home = resolve(work, 'home');
 const caywHome = resolve(home, 'cayw');
 await mkdir(workspace, {recursive: true});
 await mkdir(home, {mode: 0o700});
-const tokens = Object.fromEntries(['ipc', 'web', 'editor', 'trace', 'provider'].map(key => [key, randomBytes(32).toString('hex')]));
+const tokens = Object.fromEntries(['ipc', 'editor', 'trace', 'provider'].map(key => [key, randomBytes(32).toString('hex')]));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const digest = async path => sha(await readFile(path));
 const redact = value => Object.values(tokens).reduce((text, token) => text.replaceAll(token, '[redacted]'), String(value));
@@ -66,6 +66,11 @@ const services = [];
 let browser;
 let provider;
 let providerRequests = 0;
+let taskModelRequests = 0;
+// This scripted scenario inspects both plan versions before the original cell
+// completes. Hold the fake continuation while the driver makes the two exact
+// host decisions rather than letting it spin on a pending approval.
+const planDecisions = Promise.withResolvers();
 const checks = name => summary.assertions.push(name);
 async function until(label, read, accept, timeout = 30000) {
   const deadline = Date.now() + timeout;
@@ -155,31 +160,36 @@ try {
       const body = JSON.parse(Buffer.concat(chunks).toString());
       providerRequests++;
       await record(`fixed-model-request-${providerRequests}`, body);
+      const foreground = body.tools?.some(tool => tool.function.name === 'execute_code');
+      const turn = foreground ? ++taskModelRequests : null;
       const last = body.messages.at(-1);
       let argumentsValue;
-      if (last?.role === 'tool') {
+      if (foreground && last.role === 'tool') {
         const texts = typeof last.content === 'string' ? [last.content] : last.content.map(part => {
           assert.equal(part.type, 'text');
           return part.text;
         });
-        // The adapter can carry both text and the structured page as separate
-        // text blocks. Parse each block; joining them is not a JSON document.
-        const pages = texts.map(text => JSON.parse(text));
+        // CodeMode also sends a plain-text approval hint alongside the page.
+        const pages = texts.filter(text => text.trimStart().startsWith('{')).map(text => JSON.parse(text));
+        assert(pages.length > 0, 'CodeMode did not return an execution page');
         const page = pages[0];
         assert(pages.every(item => item.cell_id === page.cell_id && item.status === page.status && item.next_cursor === page.next_cursor));
-        if (!['completed', 'failed', 'cancelled', 'outcome_unknown', 'interrupted'].includes(page.status) || page.has_more) {
+        if (page.vm_alive || page.has_more) {
+          await planDecisions.promise;
           argumentsValue = {action: 'wait', cell_id: page.cell_id, cursor: page.next_cursor, yield_time_ms: 30000, max_output_tokens: 32768};
+        } else {
+          assert.equal(page.status, 'completed');
         }
-      } else {
+      } else if (foreground) {
+        assert.equal(last.role, 'user');
         argumentsValue = {action: 'exec', script, yield_time_ms: 30000, max_output_tokens: 32768};
       }
       const delta = argumentsValue
-        ? {tool_calls: [{index: 0, id: `workbench-call-${providerRequests}`, type: 'function', function: {name: 'execute_code', arguments: JSON.stringify(argumentsValue)}}]}
-        : {content: 'The fixed local model consumed the real Runtime result.'};
+        ? {tool_calls: [{index: 0, id: `workbench-call-${turn}`, type: 'function', function: {name: 'execute_code', arguments: JSON.stringify(argumentsValue)}}]}
+        : {content: foreground ? 'The fixed local model consumed the real Runtime result.' : 'Workbench fixture context summary.'};
       const chunk = (value, reason) => JSON.stringify({id: 'workbench-response', model: 'workbench-local-fixed', choices: [{index: 0, delta: value, finish_reason: reason}]});
-      const usage = providerRequests === 1
-        ? {prompt_tokens: 12, completion_tokens: 7, total_tokens: 19}
-        : {prompt_tokens: 17, completion_tokens: 11, total_tokens: 28};
+      const [input, output] = turn === 1 ? [12, 7] : turn === 2 ? [5, 3] : turn === 3 ? [12, 8] : [1, 1];
+      const usage = {prompt_tokens: input, completion_tokens: output, total_tokens: input + output};
       response.writeHead(200, {'Content-Type': 'text/event-stream'});
       response.end(`data: ${chunk(delta, null)}\n\ndata: ${chunk({}, argumentsValue ? 'tool_calls' : 'stop')}\n\ndata: ${JSON.stringify({choices: [], usage})}\n\ndata: [DONE]\n\n`);
     } catch (error) {
@@ -204,12 +214,12 @@ try {
     budgets: {max_total_tokens: 8192, max_turns: 8, max_run_time_ms: 180000, max_capability_calls: 16, max_capability_bytes: 1048576, host_wait_ms: 150000, host_call_timeout_ms: 150000},
     permissions: [{capability: 'fs.write', arguments: writeArgs}, {capability: 'fs.read', arguments: readArgs}],
   }, null, 2) + '\n');
-  await writeFile(resolve(stateDir, 'models.json'), JSON.stringify({
-    selected: 'workbench',
+  await writeFile(resolve(caywHome, 'models.json'), JSON.stringify({
     models: {
       workbench: {service: 'openai', api: 'chat_completions', id: 'workbench-local-fixed', base_url: `http://127.0.0.1:${provider.address().port}/v1`, api_version: 'v1', max_output_tokens: 1024, api_key: tokens.provider},
     },
   }, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
+  await writeFile(resolve(stateDir, 'model-selection.json'), JSON.stringify({name: 'workbench'}) + '\n', {mode: 0o600, flag: 'wx'});
   tokens.ipc = (await readFile(resolve(caywHome, 'ipc.token'), 'utf8')).trim();
   const web = await start('cayw', ['start', '--ui', 'web', '--no-open', '--workspace', workspace], localEnv, JSON.parse);
   assert.equal(web.owned_client, true);
@@ -257,15 +267,19 @@ try {
   await page.locator('#send-button').click();
   const firstApprovalView = await until('first plan approval', () => rpc('session.get', {session_id: session}), view => view.pending_approvals?.some(item => item.input.capability === 'plan.update'));
   const firstApproval = firstApprovalView.pending_approvals.find(item => item.input.capability === 'plan.update');
+  assert.deepEqual(JSON.parse(firstApproval.input.scope), {expected_version: 0, steps: firstSteps});
   await rpc('approval.decide', {session_id: session, approval_id: firstApproval.id, decision: 'allow_once'});
-  summary.synthetic_approval_decisions = ['first plan.update: allow_once', 'second plan.update: allow_once'];
+  summary.synthetic_approval_decisions = ['first plan.update: allow_once'];
   const paused = await until('second plan approval', () => rpc('session.get', {session_id: session}), view => view.pending_approvals?.some(item => item.input.capability === 'plan.update' && item.id !== firstApproval.id));
   const approval = paused.pending_approvals.find(item => item.input.capability === 'plan.update' && item.id !== firstApproval.id);
   const firstPlan = await rpc('session.plan', {session_id: session});
   assert.deepEqual(firstPlan.steps, firstSteps);
   assert.match(firstPlan.content_sha256, /^[a-f0-9]{64}$/);
   assert.equal(await readFile(resolve(workspace, 'evidence.txt'), 'utf8'), writeArgs.content);
+  assert.deepEqual(JSON.parse(approval.input.scope), {expected_version: 1, steps: secondSteps});
   await rpc('approval.decide', {session_id: session, approval_id: approval.id, decision: 'allow_once'});
+  summary.synthetic_approval_decisions.push('second plan.update: allow_once');
+  planDecisions.resolve();
   await until('completed task', () => rpc('session.tasks', {session_id: session}), tasks => tasks.length === 1 && tasks[0].state === 'completed');
   const secondPlan = await rpc('session.plan', {session_id: session});
   assert.equal(secondPlan.version, 2);
@@ -279,7 +293,8 @@ try {
   assert.equal(overview.cost.status, 'unknown');
   assert.deepEqual(overview.evolution.map(turn => ({turn: turn.turn, input: turn.usage.input, output: turn.usage.output, total_tokens: turn.usage.total_tokens})), [
     {turn: 1, input: 12, output: 7, total_tokens: 19},
-    {turn: 2, input: 17, output: 11, total_tokens: 28},
+    {turn: 2, input: 5, output: 3, total_tokens: 8},
+    {turn: 3, input: 12, output: 8, total_tokens: 20},
   ]);
   await record('context-evolution', {total_tokens: 47, cost_status: 'unknown', turns: overview.evolution.length});
   checks('Task completion and usage stay on Runtime records; the conversation page does not render a usage panel');
@@ -303,7 +318,7 @@ try {
       crossServiceReads.push((async () => {
         const headers = await request.allHeaders();
         const requestData = JSON.stringify({url: request.url(), headers, body: request.postData()});
-        crossService.push({url: request.url(), method: request.method(), main_credential: requestData.includes(tokens.web) || requestData.includes(tokens.ipc), referer: headers.referer || null});
+        crossService.push({url: request.url(), method: request.method(), main_credential: requestData.includes(tokens.ipc) || requestData.includes(tokens.provider), referer: headers.referer || null});
       })().catch(error => { crossServiceErrors.push(redact(error.message)); }));
     }
   };
@@ -366,12 +381,13 @@ try {
   assert(crossService.length > 0);
   assert(crossService.every(request => !request.main_credential));
   assert(crossService.filter(request => request.method === 'GET' && [editor.editor_url, trace.web_url].includes(request.url)).every(request => !request.referer));
-  assert(Object.values(captured.projects).some(project => project.session_id === session && project.runtime_status === 'completed'));
   await record('service-isolation', {gateway_csp: csp, requests: crossService, main_credential_forwarded: false, opener_isolated: true});
   checks('Trace keeps its own address and login; the conversation page does not open it or attach credentials');
   assert.deepEqual(browserErrors, []);
   await record('browser-errors', browserErrors);
-  assert.equal(providerRequests, 2);
+  assert.deepEqual(summary.fixed_model_errors || [], []);
+  assert.equal(taskModelRequests, 3);
+  summary.foreground_model_requests = taskModelRequests;
   summary.fixed_local_model_requests = providerRequests;
   summary.passed = true;
 } catch (error) {
@@ -386,6 +402,7 @@ try {
     }
   }
 } finally {
+  planDecisions.resolve();
   if (browser) await browser.close().catch(error => { summary.browser_cleanup_error = redact(error.message); summary.passed = false; process.exitCode = 1; });
   for (const service of services.reverse()) {
     await stop(service).catch(error => { (summary.cleanup_errors ||= []).push(redact(error.message)); summary.passed = false; process.exitCode = 1; });

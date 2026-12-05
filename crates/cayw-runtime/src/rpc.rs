@@ -726,7 +726,7 @@ impl Runtime {
                 let task = self.run_proactive_dispatch(&outcome).await?;
                 encode(outcome.with_task_id(task.map(|item| item.id)))
             }
-            "notify.send" | "work.notify.send" => {
+            "notify.send" => {
                 let p: NotifySend = parse(params)?;
                 encode(
                     self.send_notification_async(

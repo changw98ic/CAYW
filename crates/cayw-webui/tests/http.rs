@@ -1,7 +1,7 @@
 //! These checks protect startup validation. Network behavior is exercised via
 //! real HTTP and authenticated IPC sockets in gateway.rs.
-use cayw_webui::{GatewayLimits, IpcEndpoint, serve, serve_with_limits};
-use std::io;
+use cayw_webui::{DeviceRouter, GatewayLimits, IpcEndpoint, WebAccess, serve_configured};
+use std::{io, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -14,36 +14,19 @@ fn endpoint() -> IpcEndpoint {
 }
 
 #[tokio::test]
-async fn refuses_public_listener_and_invalid_or_shared_web_credentials() {
+async fn local_access_refuses_non_loopback_listener() {
     let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let error = serve(
+    let error = serve_configured(
         listener,
-        endpoint(),
-        "0123456789abcdef0123456789abcdef",
+        Arc::new(DeviceRouter::new(endpoint())),
+        WebAccess::Local,
+        GatewayLimits::default(),
+        None,
         CancellationToken::new(),
     )
     .await
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    for token in [
-        "",
-        "ok",
-        "id",
-        "with space",
-        "秘密",
-        "fedcba9876543210fedcba9876543210",
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let error = serve(listener, endpoint(), token, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(
-            !error
-                .to_string()
-                .contains("fedcba9876543210fedcba9876543210")
-        );
-    }
 }
 
 #[tokio::test]
@@ -71,11 +54,12 @@ async fn startup_rejects_budgets_that_could_starve_control_requests() {
         },
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let error = serve_with_limits(
+        let error = serve_configured(
             listener,
-            endpoint(),
-            "0123456789abcdef0123456789abcdef",
+            Arc::new(DeviceRouter::new(endpoint())),
+            WebAccess::Local,
             limits,
+            None,
             CancellationToken::new(),
         )
         .await

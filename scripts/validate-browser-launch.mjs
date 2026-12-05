@@ -185,7 +185,9 @@ try {
   assert.equal((await rpc(openLan.ready.url)).status, 200);
   await page.goto(openLan.ready.open_url);
   await page.locator('#workspace').waitFor({ state: 'visible' });
-  await page.locator('#network-notice').filter({ hasText: '未配置账号' }).waitFor();
+  await page.locator('#network-notice')
+    .filter({ hasText: '局域网可以直接打开这个页面' })
+    .filter({ hasText: 'cayw account' }).waitFor();
   assert(await page.locator('#logout').isHidden());
   await page.reload();
   await page.locator('#workspace').waitFor({ state: 'visible' });

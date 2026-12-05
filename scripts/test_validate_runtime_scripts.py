@@ -1,5 +1,7 @@
 """Offline checks for example selection and the product lock fault fixture."""
 import ast
+import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -35,8 +37,13 @@ class RuntimeScriptTests(unittest.TestCase):
         code = compile(ast.fix_missing_locations(block), '<lock-fixture>', 'exec')
         with tempfile.TemporaryDirectory() as td:
             data = Path(td) / 'cayw'
-            data.mkdir()
-            lock = data / 'init.lock'
+            workspace = Path(td) / 'workspace'
+            workspace.mkdir()
+            key = hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest()
+            activation = data / 'workspaces' / key
+            activation.mkdir(parents=True)
+            (activation / 'architecture-plugins.json').write_text('{}')
+            lock = activation / 'init.lock'
             lock.write_text('original')
             mkdir, rename = Path.mkdir, Path.rename
 
@@ -62,7 +69,7 @@ class RuntimeScriptTests(unittest.TestCase):
                 return {'entries': [{'name': 'process', 'enabled': True, 'available': True}]}
 
             scope = {'Path': Path, 'env': {'CAYW_HOME': str(data)}, 'rpc': rpc,
-                     'ready': {}, 'token': None}
+                     'ready': {}, 'token': None, 'workspace': workspace, 'hashlib': hashlib, 'os': os}
             with patch.object(Path, 'mkdir', make), patch.object(Path, 'rename', move):
                 if fault:
                     with self.assertRaises(OSError):
@@ -71,7 +78,7 @@ class RuntimeScriptTests(unittest.TestCase):
                     exec(code, scope)
                     self.assertEqual(len(calls), 2)
             self.assertEqual(lock.read_text(), 'original')
-            self.assertFalse((data / 'init-lock.bak').exists())
+            self.assertFalse((activation / 'init-lock.bak').exists())
 
     def test_lock_fixture_restores_original(self):
         for fault in (None, 'rename', 'mkdir', 'rpc'):

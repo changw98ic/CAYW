@@ -1,36 +1,67 @@
 // macOS browser -> WebUI -> unique Client -> workspace Runtime -> live model
-// -> approval -> Host effect -> final browser rendering acceptance.
+// -> local permission rule -> Host effect -> final browser rendering acceptance.
 //
 // CAYW_PLAYWRIGHT_MODULE=/absolute/playwright/index.mjs \
 // CAYW_CHROMIUM='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
 // node scripts/validate-live-webui-e2e.mjs TARGET_DEBUG NEW_EVIDENCE_DIR
+// Run live month-close in a terminal without an outer command deadline. The
+// scenario waits for both tasks to settle; startup and individual RPCs still
+// report their own failures.
+// For an interrupted routed month-close validation, append routed-month-close
+// and the previous evidence directory to run only its correction in the original sessions.
 import assert from 'node:assert/strict';
-import {spawn, execFileSync} from 'node:child_process';
+import {spawn, spawnSync, execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
+import {existsSync} from 'node:fs';
 import {mkdir, readFile, realpath, writeFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {once} from 'node:events';
 import {release} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
+import {checkMonthCloseBrowser} from './validate-month-close-browser.mjs';
+import {checkRoutedMonthClose} from './validate-month-close-routed.mjs';
 
 assert.equal(process.platform, 'darwin', 'This validation is scoped to macOS.');
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const binDir = resolve(process.argv[2] || resolve(root, 'target/debug'));
 assert(process.argv[3], 'Provide a new evidence directory.');
 const out = resolve(process.argv[3]);
+const scenario = process.argv[4] ?? 'smoke';
+assert(['smoke', 'month-close', 'routed-month-close'].includes(scenario), 'Unknown browser scenario.');
+const routed = scenario === 'routed-month-close';
+const monthClose = scenario !== 'smoke';
+if (monthClose) assert(process.env.CAYW_E2E_MODEL, 'Set the approved live model for month-close.');
 const modelId = process.env.CAYW_E2E_MODEL || 'auto/deepseek-v4.1-flash';
 const modelBaseUrl = process.env.CAYW_E2E_BASE_URL || 'http://127.0.0.1:3425/v1';
 const playwrightName = process.env.CAYW_PLAYWRIGHT_MODULE || 'playwright';
 const {chromium} = await import(playwrightName.startsWith('/') ? pathToFileURL(playwrightName).href : playwrightName);
 
-await mkdir(out, {recursive: false});
-const work = resolve(out, 'work');
+await mkdir(out, {mode: 0o700});
+const resumedRun = process.argv[5] && resolve(process.argv[5]);
+assert(!resumedRun || routed, 'Only routed month-close can continue a previous delivery.');
+const resume = resumedRun && {
+  main: JSON.parse(await readFile(resolve(resumedRun, 'initial-main.json'), 'utf8')),
+  child: JSON.parse(await readFile(resolve(resumedRun, 'initial-child.json'), 'utf8')),
+};
+const work = resolve(resumedRun || out, 'work');
 const workspace = resolve(work, 'workspace');
 const home = resolve(work, 'home');
 const caywHome = resolve(home, 'cayw');
-await mkdir(workspace, {recursive: true});
-await mkdir(home, {mode: 0o700});
+if (!resume) await mkdir(home, {recursive: true, mode: 0o700});
+if (!monthClose) await mkdir(workspace);
+const monthRoot = resolve(work, 'month-close');
+const activeWorkspace = monthClose ? resolve(monthRoot, 'workspace') : workspace;
+function monthCloseCommand(action, ...args) {
+  const snapshot = resume ? resolve(out, `${action}-regrade`) : null;
+  const result = spawnSync('python3', ['-B', resolve(root, 'scripts/validate-month-close.py'), action, monthRoot,
+    ...(snapshot ? ['--snapshot', snapshot] : []), ...args], {cwd: root, stdio: 'inherit'});
+  if (result.error) throw result.error;
+  if (result.status === 0) return true;
+  const review = resolve(snapshot ?? monthRoot, 'review', 'evidence', `${action}-checks.json`);
+  if (routed && action !== 'prepare' && result.status === 1 && existsSync(review)) return false;
+  throw new Error(`Month-close ${action} failed (${result.status ?? result.signal})`);
+}
 
 const binary = resolve(binDir, 'cayw');
 const webuiBinary = resolve(binDir, 'cayw-webui');
@@ -50,6 +81,16 @@ const sourcePaths = [
   'Cargo.toml',
   'Cargo.lock',
   'scripts/validate-live-webui-e2e.mjs',
+  ...(routed ? ['scripts/validate-month-close-routed.mjs', 'crates/cayw-trace-debug/src/main.rs',
+    'crates/cayw-trace-debug/src/engine.rs', 'crates/cayw-codemode/src/graph.rs',
+    'crates/cayw-cells/src/tool.rs', 'crates/cayw-cells/src/manager.rs',
+    'crates/cayw-runtime/src/completion.rs', 'crates/cayw-runtime/src/permissions.rs',
+    'crates/cayw-runtime/src/scheduler.rs',
+    'crates/cayw-trace-debug/assets/app.js'] : []),
+  ...(monthClose ? [
+    'scripts/validate-month-close-browser.mjs', 'scripts/validate-month-close.py',
+    'scripts/product_eval.py', 'scripts/product_eval_cases.py', 'scripts/product_eval_month_close.py',
+  ] : []),
   'crates/cayw-runtime/src/main.rs',
   'crates/cayw-runtime/src/cli_workspaces.rs',
   'crates/cayw-runtime/src/cli_settings.rs',
@@ -85,6 +126,8 @@ const summary = {
   binary: {path: binary, sha256: binaryReceipt},
   webui_binary: {path: webuiBinary, sha256: webuiBinaryReceipt},
   model: {requested: modelId, base_url: modelBaseUrl, authentication: 'none'},
+  scenario,
+  ...(resume ? {resumed_run: resumedRun} : {}),
   assertions: [],
   passed: false,
 };
@@ -107,7 +150,7 @@ async function until(label, read, accept, timeout = 180000) {
 }
 
 async function launch() {
-  const child = spawn(binary, ['start', '--ui', 'web', '--no-open', '--workspace', workspace], {
+  const child = spawn(binary, ['start', '--ui', 'web', '--no-open', '--workspace', activeWorkspace], {
     cwd: root,
     env: {
       PATH: process.env.PATH,
@@ -181,15 +224,38 @@ async function screenshot(name) {
 }
 
 try {
+  if (monthClose) {
+    if (resume) {
+      const catalog = JSON.parse(await readFile(resolve(resumedRun, 'model-catalog.json'), 'utf8'));
+      assert.equal(catalog.selected, modelId);
+      assert.equal(catalog.base_url, modelBaseUrl);
+      const previous = await readFile(resolve(resumedRun, 'summary.json'), 'utf8').then(JSON.parse, error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (previous === null) {
+        summary.resumed_build_verification = 'unavailable: the first run did not write its final summary';
+        console.warn(summary.resumed_build_verification);
+      } else {
+        assert.equal(previous.binary.sha256, binaryReceipt);
+        assert.equal(previous.webui_binary.sha256, webuiBinaryReceipt);
+        summary.resumed_build_verification = 'matched';
+      }
+    } else {
+      await mkdir(caywHome, {mode: 0o700});
+      monthCloseCommand('prepare', '--cayw-home', caywHome);
+    }
+  }
   const catalogResponse = await fetch(`${modelBaseUrl.replace(/\/$/, '')}/models`, {
     signal: AbortSignal.timeout(10000),
   });
   assert.equal(catalogResponse.status, 200, 'The selected live model gateway is unavailable.');
   const catalog = await catalogResponse.json();
-  assert(
-    Array.isArray(catalog.data) && catalog.data.some(model => model.id === modelId),
-    `The model catalog does not contain ${modelId}.`,
-  );
+  assert(Array.isArray(catalog.data), 'Invalid model catalog.');
+  const selectedModel = catalog.data.find(model => model.id === modelId);
+  assert(selectedModel, `The model catalog does not contain ${modelId}.`);
+  if (monthClose) assert(Number.isSafeInteger(selectedModel.max_output_tokens) && selectedModel.max_output_tokens > 0,
+    'The approved model catalog entry must declare a positive max_output_tokens.');
   await record('model-catalog', {
     base_url: modelBaseUrl,
     entries: catalog.data.length,
@@ -205,11 +271,11 @@ try {
   assert.equal(ready.browser_open, 'disabled');
   checks('A fresh isolated macOS product start owns one Client and one Client-managed WebUI');
 
-  async function rpc(method, params = {}) {
+  async function rpc(method, params = {}, workspaceId = ready.workspace_id) {
     const response = await fetch(`${ready.url}api/rpc`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json', Origin: new URL(ready.url).origin},
-      body: JSON.stringify({method, params, workspace_id: ready.workspace_id}),
+      body: JSON.stringify({method, params, workspace_id: workspaceId}),
       signal: AbortSignal.timeout(180000),
     });
     const body = await response.json();
@@ -220,12 +286,18 @@ try {
   const beforeHealth = await rpc('runtime.health');
   const beforeModels = await rpc('settings.models.list');
   assert.equal(beforeHealth.status, 'ok');
-  assert.equal(beforeModels.selected, null);
-  assert.deepEqual(beforeModels.models, {});
-  checks('The fresh Client, Runtime and WebUI start without a selected model');
+  if (resume) {
+    assert.equal(beforeModels.selected, 'live-browser-e2e');
+    assert.equal(beforeModels.health.model, modelId);
+  } else {
+    assert.equal(beforeModels.selected, null);
+    assert.deepEqual(beforeModels.models, {});
+    checks('The fresh Client, Runtime and WebUI start without a selected model');
+  }
 
   browser = await chromium.launch({
     headless: true,
+    timeout: 0,
     ...(process.env.CAYW_CHROMIUM
       ? {executablePath: process.env.CAYW_CHROMIUM}
       : {channel: 'chrome'}),
@@ -235,6 +307,8 @@ try {
     viewport: {width: 1440, height: 1000},
     reducedMotion: 'reduce',
   });
+  // Apply to the conversation and Trace tabs, including navigation waits.
+  context.setDefaultTimeout(0);
   page = await context.newPage();
   browserErrors = [];
   rpcTrace = [];
@@ -251,15 +325,18 @@ try {
     rpcTrace.push({method, status: response.status()});
   });
 
-  await rpc('settings.models.put', {
+  if (!resume) await rpc('settings.models.put', {
     name: 'live-browser-e2e',
+    credential: 'remove',
     model: {
       service: 'magpie',
       api: 'chat_completions',
       id: modelId,
       base_url: modelBaseUrl,
       api_version: 'v1',
-      max_output_tokens: 2048,
+      max_output_tokens: monthClose ? selectedModel.max_output_tokens : 2048,
+      ...(monthClose && selectedModel.context_window !== undefined
+        ? {context_window: selectedModel.context_window} : {}),
     },
   });
   await rpc('settings.models.use', {name: 'live-browser-e2e'});
@@ -284,6 +361,16 @@ try {
   });
   checks('The conversation page has no model form; settings RPC saves and hot-selects a no-auth live model');
 
+  if (routed) {
+    const selectModel = workspaceId => rpc('settings.models.use', {name: 'live-browser-e2e'}, workspaceId);
+    const result = await checkRoutedMonthClose({page, context, rpc, ready, workspace: activeWorkspace, binDir,
+      caywHome, work: monthRoot, out, record, grade: monthCloseCommand, until, selectModel, secrets, modelId, resume});
+    await record('routed-month-close-result', result);
+    checks(resume ? 'The correction was dispatched through WebUI to the original work item and child Session'
+      : 'Two WebUI tasks were dispatched by the main Session to the same child Session');
+    assert(result.module_graph_verified, 'The module graph was not verified');
+    assert(Object.values(result.delivery_by_phase).every(Boolean), 'The delivery failed independent checks');
+  } else {
   await page.locator('#session-label').fill('Live browser E2E');
   await page.locator('#create-button').click();
   await page.getByRole('heading', {name: 'Live browser E2E', exact: true}).waitFor();
@@ -292,6 +379,20 @@ try {
   const sessionId = sessions[0].id;
   summary.session_id = sessionId;
 
+  if (monthClose) {
+    const result = await checkMonthCloseBrowser({page, rpc, sessionId, work: monthRoot,
+      record, grade: monthCloseCommand, until, screenshot});
+    await record('month-close-result', result);
+    checks('Two browser tasks deliver independently checked initial and corrected reports in the same Session');
+  } else {
+    await checkSmoke();
+  }
+  }
+  const submissions = monthClose && !resume ? 2 : 1;
+  assert.equal(rpcTrace.filter(entry => entry.method === 'task.enqueue').length, submissions);
+  assert.equal(rpcTrace.filter(entry => entry.method === 'task.resume').length, submissions);
+
+  async function checkSmoke() {
   const fileMarker = 'CAYW_LIVE_WEBUI_E2E_FILE';
   const finalMarker = 'CAYW_LIVE_WEBUI_E2E_OK';
   const prompt = [
@@ -305,17 +406,10 @@ try {
   await page.locator('#prompt').fill(prompt);
   await page.locator('#send-button').click();
 
-  const approval = page.locator('#messages .approval-question').filter({hasText: 'fs.write'});
-  await approval.waitFor({state: 'visible', timeout: 180000});
-  await approval.filter({hasText: 'live-e2e.txt'}).waitFor();
-  await screenshot('approval-visible');
-  await approval.getByRole('button', {name: '允许一次', exact: true}).click();
-  checks('The live model requests execute_code and the browser exposes the exact fs.write approval');
-
   await page.locator('#messages article.message.assistant .body')
     .filter({hasText: finalMarker})
-    .waitFor({timeout: 180000});
-  await page.locator('#session-state').filter({hasText: '就绪'}).waitFor({timeout: 30000});
+    .waitFor();
+  await page.locator('#session-state').filter({hasText: '就绪'}).waitFor();
   assert.equal(await readFile(resolve(workspace, 'live-e2e.txt'), 'utf8'), fileMarker);
 
   const snapshot = await rpc('session.get', {session_id: sessionId});
@@ -345,11 +439,25 @@ try {
   assert.equal(toolResults[0].outcome_unknown, false);
   assert.equal(toolResults[0].structured_content?.status, 'completed');
   assert.equal(finalMessages.length, 1);
+  const writes = events.map(({event}) => event).filter(event => (
+    event.type === 'capability_settled' && event.call.name === 'fs.write'
+  ));
+  assert.equal(writes.length, 1);
+  const permissions = events.map(({event}) => event).filter(event => (
+    event.type === 'host' && event.kind === 'permission_rule_allowed'
+      && event.data.capability === 'fs.write'
+  ));
+  assert.equal(permissions.length, 1);
+  assert.equal(permissions[0].data.rule, 'workspace_mutation');
+  assert.deepEqual(permissions[0].data.key, writes[0].call.key);
+  assert.deepEqual(JSON.parse(permissions[0].data.scope), {
+    path: 'live-e2e.txt', content: fileMarker,
+  });
   assert.equal(overview.evolution.length, 2);
   assert(overview.evolution.every(turn => turn.usage.total_tokens > 0));
-  summary.real_generation_requests = overview.evolution.length;
+  summary.foreground_model_turns = overview.evolution.length;
   summary.known_usage_tokens = overview.tokens.total_tokens;
-  checks('One browser task completes a real two-request model/tool/model loop with one Host file effect');
+  checks('Two foreground model turns complete one file write under the local workspace permission rule');
 
   await screenshot('completed-conversation');
   await page.reload();
@@ -358,13 +466,22 @@ try {
     .filter({hasText: finalMarker})
     .waitFor();
   assert.equal(await page.locator('#session-state').textContent(), '就绪');
-  checks('A full page reload renders the durable final answer without replay');
+  assert.deepEqual(await rpc('session.tasks', {session_id: sessionId}), tasks);
+  checks('A full page reload renders the saved answer without submitting another task');
+  await record('runtime-result', {
+    session: snapshot,
+    tasks,
+    context_overview: overview,
+    events,
+    file: {path: 'live-e2e.txt', content: fileMarker},
+    model: models,
+  });
+  }
 
   const requiredMethods = [
-    'session.create',
+    ...(routed ? [] : ['session.create']),
     'task.enqueue',
     'task.resume',
-    'approval.reply',
     'session.events',
     'session.get',
   ];
@@ -376,14 +493,6 @@ try {
   }
   assert.deepEqual(browserErrors, []);
   await record('browser-rpc-trace', rpcTrace);
-  await record('runtime-result', {
-    session: snapshot,
-    tasks,
-    context_overview: overview,
-    events,
-    file: {path: 'live-e2e.txt', content: fileMarker},
-    model: models,
-  });
   await record('browser-errors', browserErrors);
   checks('Browser RPC trace, Runtime terminal state, events, usage and disk effect agree');
   summary.passed = true;
@@ -430,7 +539,7 @@ try {
     passed: summary.passed,
     out,
     assertions: summary.assertions.length,
-    real_generation_requests: summary.real_generation_requests,
+    foreground_model_turns: summary.foreground_model_turns,
     known_usage_tokens: summary.known_usage_tokens,
     error: summary.error,
     cleanup_error: summary.cleanup_error,

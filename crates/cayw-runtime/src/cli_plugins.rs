@@ -627,12 +627,13 @@ impl Plugins {
                     ))
                 };
                 if let Some(message) = blocked {
-                    let recorded = ActivationError {
-                        message,
-                        outcome_unknown: true,
-                    };
-                    if activation.last_error.as_ref() != Some(&recorded) {
-                        activation.last_error = Some(recorded);
+                    // Doctor exposes the activation error and the cleanup ledger
+                    // separately. Do not replace earlier evidence with the block.
+                    if activation.last_error.is_none() {
+                        activation.last_error = Some(ActivationError {
+                            message,
+                            outcome_unknown: true,
+                        });
                         changed = true;
                     }
                     continue;

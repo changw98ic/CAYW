@@ -92,12 +92,35 @@ async fn final_response_cannot_complete_a_yielded_vm() {
 }
 
 #[tokio::test]
-async fn final_response_cannot_discard_unread_output() {
-    rejects_early_final(
-        "text(string.rep('x', 2000)); return 7",
-        "unread cell output",
+async fn final_response_receives_unread_terminal_output_without_a_wait_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(
+        dir.path().join("sessions.db"),
+        dir.path(),
+        Arc::new(EarlyFinal("return string.rep('x', 2000)")),
+        Model::new("fixture", "early-final"),
+        RuntimeConfig::default(),
     )
-    .await;
+    .unwrap();
+    let id = runtime.create(None).unwrap().id;
+    let view = runtime
+        .prompt(&id, "run", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(runtime.tasks(&id).unwrap()[0].state, TaskState::Completed);
+    assert_eq!(view.executions.len(), 1);
+    assert_eq!(
+        view.messages
+            .iter()
+            .filter(|m| matches!(m, Message::ToolResult(_)))
+            .count(),
+        1
+    );
+    assert!(
+        view.messages
+            .iter()
+            .any(|m| !m.is_user_statement() && m.text().contains(&"x".repeat(2000)))
+    );
 }
 
 #[tokio::test]
@@ -194,6 +217,10 @@ impl Provider for Paged {
                     })
                 }
             }
+            Some(Message::User {
+                author: cayw_ai::MessageAuthor::Runtime,
+                ..
+            }) => None,
             _ => Some(json!({
                 "action":"exec",
                 "script":"cayw.call('fs.write',{path='once.txt',content='once'}); text(string.rep('x',2000)); text('tail'); return 'return'",
@@ -237,20 +264,27 @@ async fn paged_run(mode: ReadMode) {
     .unwrap();
     let id = runtime.create(None).unwrap().id;
     let result = runtime.prompt(&id, "run", CancellationToken::new()).await;
-    match mode {
-        ReadMode::SkipFirst => {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("unread cell output")
-            );
-            assert_eq!(runtime.tasks(&id).unwrap()[0].state, TaskState::Failed);
-        }
-        ReadMode::Replay => {
-            result.unwrap();
-            assert_eq!(runtime.tasks(&id).unwrap()[0].state, TaskState::Completed);
-        }
+    let completed = result.unwrap();
+    assert_eq!(runtime.tasks(&id).unwrap()[0].state, TaskState::Completed);
+    if matches!(mode, ReadMode::SkipFirst) {
+        let notice = completed
+            .messages
+            .iter()
+            .find(|m| {
+                matches!(
+                    m,
+                    Message::User {
+                        author: cayw_ai::MessageAuthor::Runtime,
+                        ..
+                    }
+                ) && m.text().starts_with("Additional output from the original")
+            })
+            .expect("the missing page is delivered by Runtime");
+        let text = notice.text();
+        let repaired: CellPage = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(repaired.cursor, 0);
+        assert_eq!(repaired.next_cursor, 1);
+        assert_eq!(repaired.outputs.len(), 1);
     }
     assert_eq!(std::fs::read(workspace.join("once.txt")).unwrap(), b"once");
     let events = runtime.events(&id, 0, 1000).unwrap();
@@ -327,7 +361,7 @@ async fn paged_run(mode: ReadMode) {
 }
 
 #[tokio::test]
-async fn skipping_an_oversized_first_item_cannot_hide_unread_output() {
+async fn skipping_the_first_item_delivers_only_the_missing_range() {
     paged_run(ReadMode::SkipFirst).await;
 }
 
@@ -407,4 +441,121 @@ async fn intermediate_failed_cell_can_recover_when_final_cell_succeeds() {
         .await
         .unwrap();
     assert_eq!(runtime.tasks(&id).unwrap()[0].state, TaskState::Completed);
+}
+
+#[derive(Default)]
+struct FinishAfterApproval {
+    received: tokio::sync::Notify,
+    finish: Arc<tokio::sync::Notify>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Provider for FinishAfterApproval {
+    fn stream(&self, request: ModelRequest, _: CancellationToken) -> AssistantStream {
+        let mut message = AssistantMessage::new(&request.model);
+        message.usage = Usage {
+            input: 1,
+            output: 1,
+            total_tokens: 2,
+            ..Default::default()
+        };
+        message.usage_status = UsageStatus::Reported;
+        let count = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match count {
+            0 => {
+                message.stop_reason = StopReason::ToolUse;
+                message.content.push(Content::ToolCall(ToolCall::new("launch", "execute_code", json!({
+                    "action":"exec", "script":"text('already delivered'); cayw.call('fs.write',{path='effect.txt',content='once'})"
+                }))));
+                Box::pin(futures::stream::iter([AssistantEvent::Done { message }]))
+            }
+            1 => {
+                let Some(Message::ToolResult(result)) = request.messages.last() else {
+                    panic!("expected first tool page")
+                };
+                let page: CellPage =
+                    serde_json::from_value(result.structured_content.clone().unwrap()).unwrap();
+                assert!(page.vm_alive);
+                assert_eq!(page.next_cursor, 1);
+                assert!(!page.has_more);
+                self.received.notify_one();
+                message.stop_reason = StopReason::Stop;
+                message.content.push(Content::text("Done"));
+                // The test releases this owned gate after observing the original terminal.
+                let gate = self.finish.clone();
+                Box::pin(futures::stream::once(async move {
+                    gate.notified().await;
+                    AssistantEvent::Done { message }
+                }))
+            }
+            _ => panic!("completion must not ask the model to poll a stopped cell"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_cell_with_all_output_delivered_accepts_final_after_a_running_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FinishAfterApproval::default());
+    let runtime = Runtime::open(
+        dir.path().join("core.sqlite"),
+        dir.path(),
+        provider.clone(),
+        Model::new("fixture", "running-page"),
+        RuntimeConfig::default(),
+    )
+    .unwrap();
+    let session = runtime.create(None).unwrap().id;
+    let run = runtime.prompt(&session, "run", CancellationToken::new());
+    let approve_and_finish = async {
+        provider.received.notified().await;
+        let approval = loop {
+            if let Some(approval) = runtime
+                .get(&session)
+                .unwrap()
+                .pending_approvals
+                .into_iter()
+                .next()
+            {
+                break approval;
+            }
+            tokio::task::yield_now().await;
+        };
+        runtime
+            .approve(
+                &session,
+                &approval.id,
+                cayw_runtime::ApprovalChoice::AllowOnce,
+                "fixture",
+            )
+            .unwrap();
+        while !runtime
+            .get(&session)
+            .unwrap()
+            .executions
+            .iter()
+            .any(|e| e.terminal.is_some())
+        {
+            tokio::task::yield_now().await;
+        }
+        provider.finish.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(run, approve_and_finish)
+    })
+    .await
+    .expect("the original cell and its approval should settle");
+    let view = result.unwrap();
+    assert_eq!(
+        runtime.tasks(&session).unwrap()[0].state,
+        TaskState::Completed
+    );
+    assert_eq!(view.executions.len(), 1);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        std::fs::read(dir.path().join("effect.txt")).unwrap(),
+        b"once"
+    );
 }

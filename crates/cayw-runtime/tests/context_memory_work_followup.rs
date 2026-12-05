@@ -3461,7 +3461,7 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
     let (mut server1, client1) = spawn_serve().await;
 
     // Verify custom `main_session_dir` from `--config` was opened and marked `main_session: true`!
-    let listed = ipc_call(&client1, "settings.workspaces.list", json!({})).await;
+    let listed = ipc_call(&client1, "client.workspaces.list", json!({})).await;
     let entries = listed["workspaces"].as_array().unwrap();
     let main_entry = entries
         .iter()
@@ -3487,6 +3487,7 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
         "settings.models.put",
         json!({
             "name": "e2e-openai",
+            "credential": "replace",
             "model": {
                 "service": "openai",
                 "api": "chat_completions",
@@ -3600,18 +3601,47 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
+    // The worker's result can be visible while the main session is still
+    // relaying its status. Use the Client's follow-up queue so that turn need
+    // not finish before submission. Wait for each submitted task by ID.
+    let follow_up = |text: String| {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let submit = ws_call(
+            &client1,
+            &main_ws_id,
+            "task.submit_follow_up",
+            json!({"session_id": main_session, "request_id": request_id, "text": text}),
+        );
+        let client = &client1;
+        let workspace = &main_ws_id;
+        async move {
+            let task = submit.await;
+            let task_id = task["id"].as_str().unwrap();
+            let deadline = tokio::time::Instant::now() + watchdog;
+            loop {
+                let task =
+                    ws_call(client, workspace, "task.get", json!({"task_id": task_id})).await;
+                match task["state"].as_str().unwrap() {
+                    "completed" => break,
+                    "queued" | "running" => (),
+                    _ => panic!("queued follow-up did not complete: {task}"),
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "follow-up timed out: {task}"
+                );
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+    };
+
     // Drive additional turns to push Turn 1's multi-message Luau tool turn into eviction + `StopReason::Length` compression/summary,
     // then verify `session.maintenance.status` AND another turn with active compression!
     for turn in 2..=6 {
-        ws_call(
-            &client1,
-            &main_ws_id,
-            "session.prompt",
-            json!({
-                "session_id": main_session,
-                "text": format!("第{turn}轮推进：{}", "主会话上下文压缩与多消息工具轮驱逐验证".repeat(16))
-            }),
-        )
+        follow_up(format!(
+            "第{turn}轮推进：{}",
+            "主会话上下文压缩与多消息工具轮驱逐验证".repeat(16)
+        ))
         .await;
     }
 
@@ -3672,16 +3702,7 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
     );
 
     // Add second memory fact (`MEM_FACT_TWO`) while Compression/Summary is active in the session!
-    ws_call(
-        &client1,
-        &main_ws_id,
-        "session.prompt",
-        json!({
-            "session_id": main_session,
-            "text": "继续对话并记住 MEM_FACT_TWO"
-        }),
-    )
-    .await;
+    follow_up("继续对话并记住 MEM_FACT_TWO".into()).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {

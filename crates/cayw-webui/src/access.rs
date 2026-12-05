@@ -1,6 +1,6 @@
 //! Local browser access has no login. Explicit LAN access uses a password
 //! account, when configured, and ephemeral HttpOnly sessions. Runtime IPC authentication is separate.
-use super::{authorized, error_response, one_header};
+use super::{error_response, one_header};
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
@@ -161,10 +161,6 @@ impl LanAccount {
 pub enum WebAccess {
     Local,
     Lan(Option<LanAccount>),
-    /// Compatibility for existing explicit Rust gateway callers; never selected
-    /// by the CLI and never permitted on a non-loopback listener.
-    #[doc(hidden)]
-    LegacyBearer(String),
 }
 struct Session {
     authority: String,
@@ -179,7 +175,6 @@ struct State {
 enum Mode {
     Local,
     Lan,
-    LegacyBearer(String),
 }
 pub(super) struct BrowserAccess {
     mode: Mode,
@@ -200,7 +195,6 @@ impl BrowserAccess {
         let (mode, account) = match mode {
             WebAccess::Local => (Mode::Local, None),
             WebAccess::Lan(account) => (Mode::Lan, account),
-            WebAccess::LegacyBearer(token) => (Mode::LegacyBearer(token), None),
         };
         Self {
             mode,
@@ -237,7 +231,6 @@ impl BrowserAccess {
         }
         match &self.mode {
             Mode::Local => true,
-            Mode::LegacyBearer(token) => authorized(headers, token),
             Mode::Lan => {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.account.is_none()

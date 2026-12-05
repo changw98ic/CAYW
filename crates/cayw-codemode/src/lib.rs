@@ -3,6 +3,7 @@
 //! Each execution gets a fresh sandbox. The host remains responsible for permissions,
 //! capability cancellation, and reconciliation of effects whose outcome is unknown.
 
+pub mod graph;
 mod json;
 mod runtime;
 mod tool;

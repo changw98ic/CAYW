@@ -25,10 +25,16 @@ import sys
 import threading
 import time
 
+# -I omits the script directory from Python's module search path.
+sys.path.append(str(Path(__file__).resolve().parent))
+from validation_ipc import (IPC_VERSION, MAX_FRAME_BYTES, encode_frame, hello_limit,
+                            read_frame, read_response, result_of)
+
 WATCHDOG = 60
 ROUTE = 'group/auto-deepseek-v4-1-flash'
 FIRST = 'CASE:round1 Read source.txt, copy its complete contents to round1.txt, and report the observed nonce.'
 SECOND = 'CASE:round2 Continue from the previous observed fact. Read round1.txt and write round2.txt with continued: prepended. Report that same nonce.'
+AFTER_CANCEL = 'Read-only follow-up completed without rerunning the cancelled command.'
 
 
 def require(condition, reason):
@@ -156,10 +162,14 @@ class Fixture:
                         save(owner.directory / ('request-%03d.json' % number), entry)
                     last_user = max(index for index, message in enumerate(request['messages'])
                                     if message['role'] == 'user')
-                    text = json.dumps(request['messages'][last_user]['content'])
-                    match = re.search(r'CASE:([a-z0-9-]+)', text)
-                    require(match is not None, 'unrecognized fixture input')
-                    case = match[1]
+                    case = owner.foreground_case(request)
+                    if case is None:
+                        require(any(message['role'] == 'system' and message['content'].startswith((
+                            'Compress this historical session prefix ',
+                            'Summarize this completed conversation segment or tool exchange ',
+                        )) for message in request['messages']), 'unrecognized background fixture input')
+                    else:
+                        require(case, 'unrecognized foreground fixture input')
                     tools = [message for message in request['messages'][last_user + 1:]
                              if message['role'] == 'tool']
                     identity = 'offline-response-%03d' % number
@@ -178,7 +188,14 @@ class Fixture:
                             self.write_chunk(b': heartbeat\n\n')
                         self.write_chunk(b'')
                         return
-                    if not tools:
+                    fragments = []
+                    if case is None:
+                        response = owner.chunk(identity, model, {'role': 'assistant', 'content':
+                                               'Synthetic summary of recorded fixture history.'}, 'stop')
+                    elif case == 'after-tool-cancel':
+                        require(not tools, 'read-only follow-up unexpectedly called a tool')
+                        response = owner.chunk(identity, model, {'role': 'assistant', 'content': AFTER_CANCEL}, 'stop')
+                    elif not tools:
                         if case == 'round1':
                             script = "local r=cayw.call('fs.read',{path='source.txt'}); cayw.call('fs.write',{path='round1.txt',content=r.content}); return r"
                         elif case == 'round2':
@@ -276,10 +293,19 @@ class Fixture:
         return cls.data({'id': identity, 'model': model,
                          'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})
 
+    @staticmethod
+    def foreground_case(request):
+        # Background context requests do not advertise executable tools. Their
+        # source text can quote a CASE marker without submitting that prompt.
+        if not request.get('tools'):
+            return None
+        user = next(item for item in reversed(request['messages']) if item['role'] == 'user')
+        match = re.search(r'CASE:([a-z0-9-]+)', json.dumps(user['content']))
+        return match[1] if match else ''
+
     def count(self, case):
         with self.lock:
-            return sum('CASE:' + case in json.dumps(row['request']['messages'])
-                       for row in self.requests)
+            return sum(self.foreground_case(row['request']) == case for row in self.requests)
 
     def close(self):
         self.server.shutdown()
@@ -297,7 +323,7 @@ class RawIpc:
         self.lock = threading.Lock()
         self.sequence = 0
         self.number = 0
-        self.pending = {}
+        self.limit = MAX_FRAME_BYTES
         self.authenticated_by = None
         self.connection_id = name
         self.responses = queue.Queue()
@@ -330,30 +356,20 @@ class RawIpc:
     def read(self):
         try:
             while True:
-                raw = self.reader.readline(2 * 1024 * 1024 + 1)
-                if not raw:
-                    self.record('eof')
-                    break
-                try:
-                    frame = json.loads(raw)
-                except ValueError:
-                    self.record('server_to_client', raw)
-                    raise
-                request = self.pending.get(frame.get('id'))
-                if request and request['method'] == 'hello' and 'result' in frame and 'error' not in frame:
-                    self.authenticated_by = request['id']
-                self.record('server_to_client', raw, frame)
+                frame = read_frame(self.reader, self.limit,
+                                   lambda raw, data: self.record('server_to_client', raw, data))
                 self.responses.put(frame)
+        except EOFError as error:
+            self.record('eof')
+            self.responses.put(error)
         except (OSError, ValueError) as error:
             self.record('read_error', error=type(error).__name__ + ': ' + str(error))
-        finally:
-            self.responses.put(None)
+            self.responses.put(error)
 
-    def send(self, method, params, version=1):
+    def send(self, method, params, version=IPC_VERSION):
         self.number += 1
         frame = {'version': version, 'id': str(self.number), 'method': method, 'params': params}
-        raw = json.dumps(frame).encode() + b'\n'
-        self.pending[frame['id']] = frame
+        raw = encode_frame(frame, self.limit)
         self.record('client_to_server', raw, frame)
         try:
             self.connection.sendall(raw)
@@ -362,12 +378,25 @@ class RawIpc:
             raise
         return frame['id']
 
-    def call(self, method, params, version=1):
+    def call(self, method, params, version=IPC_VERSION):
         identity = self.send(method, params, version)
-        response = self.responses.get(timeout=WATCHDOG)
-        require(response is not None, 'IPC connection ended before response')
-        require(response['id'] == identity, 'IPC response lost its request identity')
-        return response
+        deadline = time.monotonic() + WATCHDOG
+
+        def next_frame():
+            try:
+                frame = self.responses.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as error:
+                raise TimeoutError(f'IPC {method} did not return a terminal response') from error
+            if isinstance(frame, Exception):
+                raise frame
+            return frame
+
+        return read_response(next_frame, identity)
+
+    def authenticate(self, token):
+        response = self.call('hello', {'token': token})
+        self.limit = hello_limit(result_of('hello', response))
+        self.authenticated_by = response['id']
 
     def close(self):
         if self.closed:
@@ -719,6 +748,7 @@ class Scenario:
 
     def cancel_tool(self):
         identity = self.create('cancel original Device process')
+        baseline = self.fixture.count('tool-cancel')
         prompt = self.launch('prompt', '--session', identity, '--text', 'CASE:tool-cancel Run the fixed hold profile and wait.')
         approval = self.pending(identity)
         parent = prompt.child.pid if self.mode == 'sdk' else self.server.child.pid
@@ -739,61 +769,77 @@ class Scenario:
         cleanup = [row for row in audit if row['kind'] == 'processes_stopped' and row['task_id'] == before['id']]
         require(len(cleanup) == 1 and cleanup[0]['data']['state'] == 'drained', 'missing Device cleanup confirmation')
         require(cleanup[0]['data']['worker_id'] == before['worker_id'], 'cleanup lost original worker')
-        task = self.tasks(identity)[0]
-        require(task['id'] == before['id'] and task['state'] == 'outcome_unknown',
-                'cancellation cleared uncertain tool effects')
+        tasks = self.tasks(identity)
+        require(len(tasks) == 1, 'cancellation created a replacement task')
+        task = tasks[0]
+        require(task['id'] == before['id'] and task['state'] == 'outcome_unknown' and not task['holds_slot'],
+                'original task did not retain its unknown outcome and release its execution slot')
         terminals = [row for row in audit if row['task_id'] == task['id'] and row['kind'].startswith('run_')]
         require(len(terminals) == 1 and terminals[0]['cursor'] > cleanup[0]['cursor'],
                 'task terminal preceded confirmed cleanup')
         view = self.get(identity)
-        require(view['state'] == 'needs_reconciliation', 'unknown session was silently unfrozen')
-        previous = self.fixture.count('tool-cancel')
-        repeated = self.launch('prompt', '--session', identity,
-                               '--text', 'Do not replay the uncertain operation.')
-        repeated.finish(expected=1)
-        rejected = json.loads((self.directory / (repeated.name + '.stderr.log')).read_text())
-        require(rejected.get('code') == 'needs_reconciliation_outcome_unknown'
-                and rejected.get('session_id') == identity
-                and rejected.get('outcome_unknown') is True,
-                'rejected prompt lost the original unknown outcome')
-        require(self.fixture.count('tool-cancel') == previous and len(self.tasks(identity)) == 1,
-                'unknown task was replayed')
+        unknown = view['unresolved_capabilities']
+        require(view['state'] == 'idle' and view['attempt'] is None,
+                'confirmed process cleanup did not release the session')
+        require(len(unknown) == 1 and unknown[0]['task_id'] == task['id']
+                and unknown[0]['name'] == 'test.run' and unknown[0]['outcome']['type'] == 'outcome_unknown',
+                'cleanup lost the original unresolved capability')
+        previous = self.fixture.count('tool-cancel') - baseline
+        require(previous == 1, 'original task did not have exactly one foreground model request')
+        # The local_cli Rust reconciliation test separately checks that writes
+        # stay blocked until the operator verifies the exact original call.
+        rows = self.call('prompt', '--session', identity, '--text',
+                         'CASE:after-tool-cancel Reply without calling tools.')
+        follow_up, = [row for row in rows if row.get('type') == 'prompt_finished']
+        require(follow_up['task']['id'] != task['id'] and follow_up['task']['state'] == 'completed'
+                and AFTER_CANCEL in json.dumps(follow_up['session']['messages'][-1]),
+                'new conversation did not complete while the original effect was unresolved')
+        by_id = {row['id']: row for row in self.tasks(identity)}
+        require(set(by_id) == {task['id'], follow_up['task']['id']} and by_id[task['id']] == task
+                and self.fixture.count('tool-cancel') - baseline == previous,
+                'follow-up replayed or changed the original task')
+        require(self.get(identity)['unresolved_capabilities'] == unknown,
+                'new conversation changed the unresolved capability')
         save(self.directory / 'tool-cancel-result.json', {
             'session': identity, 'original_processes': original,
             'requested_at': requested_at, 'ack': cancelled, 'cleanup': cleanup[0],
             'task': task, 'terminal': terminals[0], 'remaining_original_processes': [],
             'process_identity_precision': 'OS pid/parent/start-time to seconds; Device microsecond identity checks are separately covered by Rust tests',
             'session_view': view, 'exit_code': code,
-            'rejected_repeat_error': rejected,
+            'follow_up_task': follow_up['task'], 'original_task_after_follow_up': by_id[task['id']],
+            'original_model_requests_before_and_after': previous,
         })
 
     def ipc_boundaries(self, identity):
         checks = []
-        for label, method, params, version in [
-            ('unauthenticated_session_read', 'session.get', {'session_id': identity}, 1),
-            ('wrong_token', 'hello', {'token': 'wrong-fixture-token'}, 1),
-            ('unknown_version', 'hello', {'token': self.token}, 2),
+        for label, method, params, version, code in [
+            ('unauthenticated_session_read', 'session.get', {'session_id': identity}, IPC_VERSION, 'handshake_required'),
+            ('wrong_token', 'hello', {'token': 'wrong-fixture-token'}, IPC_VERSION, 'unauthorized'),
+            ('unknown_version', 'hello', {'token': self.token}, IPC_VERSION + 1, 'unsupported_version'),
         ]:
             peer = RawIpc(self.address, self.directory, 'ipc-boundary-' + label)
             try:
                 response = peer.call(method, params, version)
-                require('error' in response and 'result' not in response,
-                        'invalid IPC handshake exposed data')
+                require(response.get('error', {}).get('code') == code,
+                        f'{label}: expected {code}, got {response}')
                 checks.append({'check': label, 'response': response,
                                'connection_id': peer.connection_id, 'frames': peer.frames_path.name})
             finally:
                 peer.close()
         peer = RawIpc(self.address, self.directory, 'ipc-boundary-authenticated')
         try:
-            require('result' in peer.call('hello', {'token': self.token}), 'valid auth failed')
-            for label, method, params in [
-                ('unknown_parameter', 'session.get', {'session_id': identity, 'actor': 'model'}),
-                ('future_cursor', 'session.events', {'session_id': identity, 'after': 2**63, 'limit': 1}),
-                ('page_out_of_bounds', 'session.events', {'session_id': identity, 'limit': 0}),
-                ('unknown_method', 'pretend.approve_everything', {}),
+            peer.authenticate(self.token)
+            view = result_of('session.get', peer.call('session.get', {'session_id': identity}))
+            require(view['id'] == identity, 'authenticated session read returned the wrong session')
+            for label, method, params, code in [
+                ('unknown_parameter', 'session.get', {'session_id': identity, 'actor': 'model'}, 'invalid_params'),
+                ('future_cursor', 'session.events', {'session_id': identity, 'after': view['cursor'] + 1, 'limit': 1}, 'session_error'),
+                ('page_out_of_bounds', 'session.events', {'session_id': identity, 'limit': 0}, 'session_error'),
+                ('unknown_method', 'pretend.approve_everything', {}, 'method_not_found'),
             ]:
                 response = peer.call(method, params)
-                require('error' in response and 'result' not in response, 'invalid IPC request executed')
+                require(response.get('error', {}).get('code') == code,
+                        f'{label}: expected {code}, got {response}')
                 checks.append({'check': label, 'response': response,
                                'connection_id': peer.connection_id, 'frames': peer.frames_path.name,
                                'authenticated_by': peer.authenticated_by})
@@ -840,8 +886,9 @@ class Scenario:
         identity = self.create('disconnect original execution connection')
         peer = RawIpc(self.address, self.directory, 'ipc-disconnect-execution')
         try:
-            require('result' in peer.call('hello', {'token': self.token}), 'auth failed')
-            task = peer.call('task.enqueue', {'session_id': identity, 'text': 'CASE:disconnect Wait for execution connection loss.'})['result']
+            peer.authenticate(self.token)
+            task = result_of('task.enqueue', peer.call('task.enqueue', {
+                'session_id': identity, 'text': 'CASE:disconnect Wait for execution connection loss.'}))
             peer.send('task.resume', {'task_id': task['id']})
             wait_for(lambda: 'streaming partial' in json.dumps(self.events(identity)),
                      'disconnect scenario did not persist a partial streaming event')

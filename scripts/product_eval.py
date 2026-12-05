@@ -19,7 +19,8 @@ import tempfile
 import time
 import uuid
 
-from product_eval_cases import CASES, VERSION, fixtures, pretty, rust_tests
+from product_eval_cases import CASES, RUST_REVIEW_CASES, VERSION, fixtures, pretty, rust_tests
+from product_eval_month_close import REVIEW_REPORTS
 
 BASELINE = "43a44949c5a3eae05fc125763921adef19ad83f7"
 LIMIT = 8 * 1024 * 1024
@@ -82,7 +83,9 @@ def write_json(path, value):
 
 def source_fingerprint():
     root = Path(__file__).resolve().parent
-    return digest(b"".join((root / f).read_bytes() for f in ["product_eval.py", "product_eval_cases.py"]))
+    return digest(b"".join((root / f).read_bytes() for f in (
+        "product_eval.py", "product_eval_cases.py", "product_eval_month_close.py",
+    )))
 
 
 def template(case, run_id):
@@ -167,13 +170,15 @@ def check(name, passed, detail=""):
     return {"criterion": name, "status": "passed" if passed else "failed", "detail": detail}
 
 
-def bounded_process(argv, cwd, timeout, log):
+def bounded_process(argv, cwd, timeout, log, *, extra_env=None):
     # This is a timeout/output guard, NOT a security sandbox. Never use real secrets.
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(cwd),
+           "TMPDIR": str(cwd), "LANG": "C", "RUST_BACKTRACE": "0"}
+    if extra_env is not None:
+        env.update(extra_env)
     with log.open("wb") as output:
         child = subprocess.Popen(argv, cwd=cwd, stdout=output, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True,
-                                 env={"PATH": os.environ.get("PATH", ""), "HOME": str(cwd),
-                                      "TMPDIR": str(cwd), "LANG": "C", "RUST_BACKTRACE": "0"})
+                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
         deadline = time.monotonic() + timeout
         reason = None
         while child.poll() is None:
@@ -204,25 +209,44 @@ def grade_rust(root, case, allow_exec, rustc):
         tmp = Path(tmp)
         src = tmp / "src"
         src.mkdir()
-        paths = ["lib.rs"] if case == "C02" else ["lib.rs", "ledger.rs", "report.rs"]
-        for name in paths:
-            (src / name).write_bytes(read_file(safe_file(root / "workspace", "src/" + name)))
+        inputs, _, outputs, _ = fixtures(case)
+        workspace = root / "workspace"
+        files = [name for name in inputs if name.startswith(("src/", "input/"))]
+        files.extend(name for name in outputs if name.startswith("output/") and safe_file(workspace, name).exists())
+        for name in files:
+            dest = tmp / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(read_file(safe_file(workspace, name)))
         with (src / "lib.rs").open("a") as file:
             file.write("\n" + rust_tests(case))
         compile_log, test_log = tmp / "compile.log", tmp / "tests.log"
-        compile_result = bounded_process([rustc, "--edition=2021", "--test", "src/lib.rs", "-o", "checks"], tmp, 90, compile_log)
+        compile_result = bounded_process(
+            [rustc, "--edition=2021", "--test", "src/lib.rs", "-o", "checks"], tmp, 90, compile_log,
+            extra_env={"CARGO_MANIFEST_DIR": str(tmp)},
+        )
         result = {"compile": compile_result}
         test_logs = []
         if compile_result["exit_code"] == 0 and compile_result["guard"] is None:
-            names = ["exact_values", "rejects_invalid"] if case == "C02" else ["new_contract", "rejects_bad_and_overflow"]
             result["tests"] = []
-            for name in names:
+            for name in RUST_REVIEW_CASES[case]:
                 test_log = tmp / (name + ".log")
                 test_logs.append(test_log)
                 test_name = "reviewer_checks::" + name
                 observed = bounded_process([str(tmp / "checks"), "--exact", test_name, "--test-threads=1"], tmp, 30, test_log)
                 output = read_file(test_log).decode("utf-8", errors="replace")
                 observed["complete"] = (f"test {test_name} ... ok" in output and "test result: ok. 1 passed; 0 failed; 0 ignored;" in output)
+                if case == "C05" and name in REVIEW_REPORTS:
+                    observed["reports"] = []
+                    for report_name, expected in REVIEW_REPORTS[name].items():
+                        path = tmp / f"reviewer-{report_name}.json"
+                        report_check = {"name": report_name, "expected": expected}
+                        try:
+                            report_check["actual"] = read_json(path)
+                            report_check["matches"] = pretty(report_check["actual"]) == pretty(expected)
+                        except (OSError, ValueError) as error:
+                            report_check.update(matches=False, error=str(error))
+                        observed["reports"].append(report_check)
+                    observed["complete"] &= all(r["matches"] for r in observed["reports"])
                 result["tests"].append(observed)
         logs = root / "review" / ("grade-" + uuid.uuid4().hex)
         logs.mkdir(mode=0o700)
@@ -263,7 +287,7 @@ def machine_checks(root, meta, files, outputs, expected, allow_exec=False, rustc
                 checks.append(check("result:" + name, pretty(actual) == pretty(expected[name]), "independent expected result"))
         except (OSError, ValueError, TypeError) as error:
             checks.append(check("artifact:" + name, False, str(error)))
-    if meta["case"] in ("C02", "C03"):
+    if meta["case"] in RUST_REVIEW_CASES:
         checks.append(grade_rust(root, meta["case"], allow_exec, rustc))
     return checks
 

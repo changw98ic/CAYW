@@ -12,14 +12,13 @@
 
 use async_trait::async_trait;
 use cayw_ipc::{RpcError, RpcHandler, ServerConfig};
-use cayw_webui::{GatewayLimits, IpcEndpoint, serve_with_limits};
+use cayw_webui::{DeviceRouter, GatewayLimits, IpcEndpoint, WebAccess, serve_configured};
 use reqwest::{Client as HttpClient, StatusCode};
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-const WEB_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const IPC_TOKEN: &str = "fedcba9876543210fedcba9876543210";
 
 struct MockHandler;
@@ -62,11 +61,12 @@ impl TestFixture {
         let ipc = IpcEndpoint::new(ipc_addr, IPC_TOKEN).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_with_limits(
+        tokio::spawn(serve_configured(
             listener,
-            ipc,
-            WEB_TOKEN,
+            Arc::new(DeviceRouter::new(ipc)),
+            WebAccess::Local,
             GatewayLimits::default(),
+            None,
             stop.clone(),
         ));
         Self {
@@ -84,7 +84,6 @@ impl TestFixture {
         let res = self
             .http
             .post(format!("http://{}/api/panels", self.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&body)
             .send()
             .await

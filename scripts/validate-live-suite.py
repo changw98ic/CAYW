@@ -186,7 +186,7 @@ class Suite:
                  "max_output_tokens": selected["max_output_tokens"], "context_window": selected["context_window"]}
         save(self.private / "model.json", model)
         self.command([BIN / "cayw", "models", "add", "e2e", "--file", self.private / "model.json",
-                      "--workspace", self.workspace("lifecycle")], "model-add")
+                      "--credential", "remove", "--workspace", self.workspace("lifecycle")], "model-add")
         for name in ["lifecycle", "product"]:
             self.command([BIN / "cayw", "models", "use", "e2e", "--workspace", self.workspace(name)], "model-use-" + name)
         save(self.root / "invocation.json", {"source_commit": subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip(),
@@ -251,7 +251,7 @@ class Suite:
         model["base_url"] = f"http://127.0.0.1:{relay.server.server_port}/v1"
         save(self.private / (name+"-model.json"), model)
         self.command([BIN / "cayw","models","add",name+"-relay","--file",self.private / (name+"-model.json"),
-                      "--workspace",self.workspace("lifecycle")], name+"-model-add")
+                      "--credential", "remove", "--workspace",self.workspace("lifecycle")], name+"-model-add")
         self.command([BIN / "cayw","models","use",name+"-relay","--workspace",self.workspace("lifecycle")], name+"-model-use")
 
     def restore_model(self):

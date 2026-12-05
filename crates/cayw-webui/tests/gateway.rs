@@ -3,7 +3,7 @@ use cayw_ipc::{RpcError, RpcHandler, ServerConfig};
 use cayw_webui::{
     AccountSettings, DeviceRouter, GatewayLimits, IpcEndpoint, LanAccount, OwnershipStore,
     WebAccess, WorkspaceAccountSettings, serve_configured,
-    serve_with_account_settings_for_workspace, serve_with_limits, serve_with_ownership,
+    serve_with_account_settings_for_workspace,
 };
 use reqwest::{Client as HttpClient, StatusCode};
 use serde_json::{Value, json};
@@ -24,7 +24,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const WEB_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const IPC_TOKEN: &str = "fedcba9876543210fedcba9876543210";
 
 struct RuntimeFixture {
@@ -58,7 +57,7 @@ impl RpcHandler for RuntimeFixture {
         match method {
             "runtime.health" => Ok(json!({"status":"ok", "protocol_version":3})),
             "session.prompt" if params["text"] == "secret_receipt" => Ok(
-                json!({"id":"s1","status":"ok","messages":[{"role":"assistant","content":WEB_TOKEN}]}),
+                json!({"id":"s1","status":"ok","messages":[{"role":"assistant","content":IPC_TOKEN}]}),
             ),
             "session.prompt" => {
                 self.prompt_started.add_permits(1);
@@ -90,11 +89,11 @@ impl RpcHandler for RuntimeFixture {
             )),
             "session.get" if params["session_id"] == "secrets" => Err(RpcError::new(
                 "fixture_error",
-                format!("do not expose {IPC_TOKEN} or {WEB_TOKEN}"),
+                format!("do not expose {IPC_TOKEN}"),
             )),
-            "session.get" if params["session_id"] == "secret_result" => Ok(
-                json!({"tool_output":format!("{IPC_TOKEN} / {WEB_TOKEN}"),"content":[IPC_TOKEN]}),
-            ),
+            "session.get" if params["session_id"] == "secret_result" => {
+                Ok(json!({"tool_output":format!("credential: {IPC_TOKEN}"),"content":[IPC_TOKEN]}))
+            }
             "session.get" if params["session_id"] == "secret_key" => {
                 Ok(json!({IPC_TOKEN: "must not rename keys or disclose the credential"}))
             }
@@ -180,12 +179,12 @@ impl Fixture {
         devices.register(device_id, ipc.clone()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let web_task = tokio::spawn(serve_with_ownership(
+        let web_task = tokio::spawn(serve_configured(
             listener,
             devices,
-            WEB_TOKEN,
+            WebAccess::Local,
             limits,
-            ownership,
+            Some(ownership),
             stop.clone(),
         ));
         Self {
@@ -202,12 +201,12 @@ impl Fixture {
     }
 
     async fn start_inner(limits: GatewayLimits, ownership: Option<Arc<OwnershipStore>>) -> Self {
-        Self::start_access(limits, ownership, None).await
+        Self::start_access(limits, ownership, WebAccess::Local).await
     }
     async fn start_access(
         limits: GatewayLimits,
         ownership: Option<Arc<OwnershipStore>>,
-        access: Option<WebAccess>,
+        access: WebAccess,
     ) -> Self {
         let stop = CancellationToken::new();
         let runtime = Arc::new(RuntimeFixture::default());
@@ -235,34 +234,14 @@ impl Fixture {
         let ipc = IpcEndpoint::new(ipc_addr, IPC_TOKEN).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let web_task = if let Some(access) = access {
-            tokio::spawn(serve_configured(
-                listener,
-                Arc::new(DeviceRouter::new(ipc)),
-                access,
-                limits,
-                ownership,
-                stop.clone(),
-            ))
-        } else if let Some(store) = ownership.clone() {
-            let devices = Arc::new(DeviceRouter::new(ipc));
-            tokio::spawn(serve_with_ownership(
-                listener,
-                devices,
-                WEB_TOKEN,
-                limits,
-                store,
-                stop.clone(),
-            ))
-        } else {
-            tokio::spawn(serve_with_limits(
-                listener,
-                ipc,
-                WEB_TOKEN,
-                limits,
-                stop.clone(),
-            ))
-        };
+        let web_task = tokio::spawn(serve_configured(
+            listener,
+            Arc::new(DeviceRouter::new(ipc)),
+            access,
+            limits,
+            ownership,
+            stop.clone(),
+        ));
         Self {
             addr,
             http: HttpClient::builder()
@@ -278,7 +257,6 @@ impl Fixture {
     fn rpc(&self, method: &str, params: Value) -> reqwest::RequestBuilder {
         self.http
             .post(format!("http://{}/api/rpc", self.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({"method":method,"params":params}))
     }
     async fn dispatched_artifact_rpc(
@@ -368,7 +346,7 @@ async fn startup_workspace_uses_one_client_route_without_overriding_durable_owne
     let web_task = tokio::spawn(serve_with_account_settings_for_workspace(
         web_listener,
         devices,
-        WebAccess::LegacyBearer(WEB_TOKEN.into()),
+        WebAccess::Local,
         GatewayLimits::default(),
         Some(ownership),
         WorkspaceAccountSettings {
@@ -381,11 +359,7 @@ async fn startup_workspace_uses_one_client_route_without_overriding_durable_owne
         stop.clone(),
     ));
     let http = HttpClient::builder().no_proxy().build().unwrap();
-    let request = |value: Value| {
-        http.post(format!("http://{web_addr}/api/rpc"))
-            .bearer_auth(WEB_TOKEN)
-            .json(&value)
-    };
+    let request = |value: Value| http.post(format!("http://{web_addr}/api/rpc")).json(&value);
 
     let default_routed = envelope(
         request(json!({"method":"session.list","params":{}}))
@@ -415,14 +389,14 @@ async fn startup_workspace_uses_one_client_route_without_overriding_durable_owne
     assert_eq!(primary["result"]["status"], "ok");
 
     let catalog = envelope(
-        request(json!({"method":"settings.workspaces.list","params":{}}))
+        request(json!({"method":"client.workspaces.list","params":{}}))
             .send()
             .await
             .unwrap(),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(catalog["result"]["method"], "settings.workspaces.list");
+    assert_eq!(catalog["result"]["method"], "client.workspaces.list");
 
     let owned = envelope(
         request(json!({"method":"session.get","params":{"session_id":"owned-remote"}}))
@@ -474,23 +448,14 @@ async fn static_assets_load_before_login_and_never_contain_credentials() {
         );
         let text = response.text().await.unwrap();
         assert!(!text.contains(IPC_TOKEN));
-        assert!(!text.contains(WEB_TOKEN));
     }
     fixture.close().await;
 }
 
 #[tokio::test]
-async fn bearer_host_origin_and_fetch_site_are_checked_before_forwarding() {
+async fn host_origin_and_fetch_site_are_checked_before_forwarding() {
     let fixture = Fixture::start(GatewayLimits::default()).await;
-    let endpoint = format!("http://{}/api/rpc", fixture.addr);
-    let payload = json!({"method":"runtime.health","params":{}});
     for request in [
-        fixture.http.post(&endpoint).json(&payload),
-        fixture
-            .http
-            .post(&endpoint)
-            .bearer_auth("wrong")
-            .json(&payload),
         fixture
             .rpc("runtime.health", json!({}))
             .header("host", "attacker.example:80"),
@@ -507,9 +472,6 @@ async fn bearer_host_origin_and_fetch_site_are_checked_before_forwarding() {
             .rpc("runtime.health", json!({}))
             .header("origin", format!("http://{}", fixture.addr))
             .header("origin", format!("http://{}", fixture.addr)),
-        fixture
-            .rpc("runtime.health", json!({}))
-            .header("authorization", "Bearer second-token"),
         fixture
             .rpc("runtime.health", json!({}))
             .header("host", "127.0.0.1:1"),
@@ -574,13 +536,7 @@ async fn methods_json_and_large_requests_fail_with_one_error_envelope() {
     }
     let endpoint = format!("http://{}/api/rpc", fixture.addr);
     envelope(
-        fixture
-            .http
-            .get(&endpoint)
-            .bearer_auth(WEB_TOKEN)
-            .send()
-            .await
-            .unwrap(),
+        fixture.http.get(&endpoint).send().await.unwrap(),
         StatusCode::METHOD_NOT_ALLOWED,
     )
     .await;
@@ -588,7 +544,6 @@ async fn methods_json_and_large_requests_fail_with_one_error_envelope() {
         fixture
             .http
             .post(format!("{endpoint}?token=secret"))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({"method":"runtime.health","params":{}}))
             .send()
             .await
@@ -600,7 +555,6 @@ async fn methods_json_and_large_requests_fail_with_one_error_envelope() {
         fixture
             .http
             .post(&endpoint)
-            .bearer_auth(WEB_TOKEN)
             .header("content-type", "application/json")
             .body("{")
             .send()
@@ -631,7 +585,6 @@ async fn methods_json_and_large_requests_fail_with_one_error_envelope() {
         fixture
             .http
             .request(reqwest::Method::OPTIONS, &endpoint)
-            .bearer_auth(WEB_TOKEN)
             .send()
             .await
             .unwrap(),
@@ -697,7 +650,6 @@ async fn upstream_error_messages_cannot_disclose_gateway_credentials() {
     .await;
     let text = value.to_string();
     assert!(!text.contains(IPC_TOKEN));
-    assert!(!text.contains(WEB_TOKEN));
     assert!(text.contains("[redacted]"));
     for id in ["secret_result", "secret_key"] {
         let result = envelope(
@@ -711,7 +663,6 @@ async fn upstream_error_messages_cannot_disclose_gateway_credentials() {
         .await;
         let text = result.to_string();
         assert!(!text.contains(IPC_TOKEN));
-        assert!(!text.contains(WEB_TOKEN));
         assert_eq!(result["error"]["code"], "credential_in_result");
         assert_eq!(result["error"]["outcome_unknown"], false);
     }
@@ -735,7 +686,6 @@ async fn withheld_write_result_keeps_its_effect_unknown_instead_of_fabricating_s
     .await;
     assert_eq!(value["error"]["code"], "credential_in_result");
     assert_eq!(value["error"]["outcome_unknown"], true);
-    assert!(!value.to_string().contains(WEB_TOKEN));
     assert!(!value.to_string().contains(IPC_TOKEN));
     fixture.close().await;
 }
@@ -885,7 +835,7 @@ async fn disconnected_browser_cancels_only_its_own_dispatched_prompt() {
     let mut browser = TcpStream::connect(fixture.addr).await.unwrap();
     let body =
         json!({"method":"session.prompt","params":{"session_id":"s1","text":"执行"}}).to_string();
-    browser.write_all(format!("POST /api/rpc HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {WEB_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", fixture.addr, body.len()).as_bytes()).await.unwrap();
+    browser.write_all(format!("POST /api/rpc HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", fixture.addr, body.len()).as_bytes()).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
         fixture.runtime.prompt_started.acquire(),
@@ -1218,7 +1168,7 @@ async fn undispatched_requests_keep_outcome_known() {
     stream
         .write_all(
             format!(
-                "POST /api/rpc HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {WEB_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\nnot valid json",
+                "POST /api/rpc HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\nnot valid json",
                 fixture.addr
             )
             .as_bytes(),
@@ -1267,7 +1217,7 @@ async fn slow_request_bodies_cannot_hold_all_admission_slots() {
     };
     let fixture = Fixture::start(limits).await;
     let mut slow = TcpStream::connect(fixture.addr).await.unwrap();
-    slow.write_all(format!("POST /api/rpc HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {WEB_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{", fixture.addr).as_bytes()).await.unwrap();
+    slow.write_all(format!("POST /api/rpc HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{", fixture.addr).as_bytes()).await.unwrap();
     let mut response = String::new();
     tokio::time::timeout(Duration::from_secs(5), slow.read_to_string(&mut response))
         .await
@@ -1355,13 +1305,11 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
         !script.contains("/api/panels"),
         "shipped conversation page must not call the panel API"
     );
-    assert!(!html.contains(WEB_TOKEN) && !script.contains(WEB_TOKEN));
 
     let catalog = envelope(
         fixture
             .http
             .post(format!("http://{}/api/panels", fixture.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({"method":"panels.catalog","params":{}}))
             .send()
             .await
@@ -1399,7 +1347,6 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
         fixture
             .http
             .post(format!("http://{}/api/panels", fixture.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({
                 "method":"panels.open",
                 "params":{
@@ -1424,7 +1371,6 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
         fixture
             .http
             .post(format!("http://{}/api/panels", fixture.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({
                 "method":"panels.interact",
                 "params":{
@@ -1448,7 +1394,6 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
         fixture
             .http
             .post(format!("http://{}/api/panels", fixture.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({
                 "method":"panels.open",
                 "params":{
@@ -1471,7 +1416,6 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
         fixture
             .http
             .post(format!("http://{}/api/panels", fixture.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({
                 "method":"panels.interact",
                 "params":{
@@ -1493,7 +1437,6 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
         fixture
             .http
             .post(format!("http://{}/api/panels", fixture.addr))
-            .bearer_auth(WEB_TOKEN)
             .json(&json!({"method":"panels.list_open","params":{"session_id":"webui-local"}}))
             .send()
             .await
@@ -1513,7 +1456,7 @@ async fn registered_panels_are_reachable_from_webui_product_entry() {
 }
 
 #[tokio::test]
-async fn serve_with_ownership_binds_session_and_reopen_restores_it() {
+async fn gateway_binds_session_and_reopen_restores_ownership() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("ownership.json");
     let store = Arc::new(OwnershipStore::open(&path).unwrap());
@@ -1732,12 +1675,12 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let web_addr = listener.local_addr().unwrap();
-    let web_task = tokio::spawn(serve_with_ownership(
+    let web_task = tokio::spawn(serve_configured(
         listener,
         devices.clone(),
-        WEB_TOKEN,
+        WebAccess::Local,
         GatewayLimits::default(),
-        store.clone(),
+        Some(store.clone()),
         stop.clone(),
     ));
 
@@ -1748,7 +1691,6 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
         .unwrap();
 
     let created = envelope(http.post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"session.create","workspace_id":"local","params":{"id":"sess-on-alpha","device_id":"device-alpha"}}))
         .send().await.unwrap(), StatusCode::OK).await;
     assert_eq!(
@@ -1761,7 +1703,6 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
     );
 
     let forked = envelope(http.post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"session.fork","params":{"id":"fork-on-alpha","session_id":"sess-original","device_id":"device-alpha"}}))
         .send().await.unwrap(), StatusCode::OK).await;
     assert_eq!(forked["result"]["runtime_marker"], "alpha-runtime");
@@ -1771,14 +1712,12 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
     );
 
     let cross_device = envelope(http.post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"session.fork","params":{"id":"wrong-fork","session_id":"sess-original","device_id":"local"}}))
         .send().await.unwrap(), StatusCode::BAD_REQUEST).await;
     assert_eq!(cross_device["error"]["code"], "invalid_params");
     assert!(store.session_device("wrong-fork").is_none());
 
     let missing_device = envelope(http.post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"session.create","params":{"id":"wrong-create","device_id":"device-missing"}}))
         .send().await.unwrap(), StatusCode::BAD_GATEWAY).await;
     assert_eq!(missing_device["error"]["code"], "unknown_device");
@@ -1786,7 +1725,6 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
 
     let routed = http
         .post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"session.get","params":{"session_id":"sess-original"}}))
         .send()
         .await
@@ -1799,7 +1737,6 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
 
     let task_routed = http
         .post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"task.get","params":{"task_id":"task-child"}}))
         .send()
         .await
@@ -1813,7 +1750,6 @@ async fn ownership_restore_routes_rpc_to_registered_device_endpoint() {
     // No store entry → fallback to default IPC only.
     let fallback = http
         .post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"runtime.health","params":{}}))
         .send()
         .await
@@ -1852,12 +1788,12 @@ async fn owned_unregistered_device_does_not_fall_back_to_default_ipc() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let web_addr = listener.local_addr().unwrap();
-    let web_task = tokio::spawn(serve_with_ownership(
+    let web_task = tokio::spawn(serve_configured(
         listener,
         devices,
-        WEB_TOKEN,
+        WebAccess::Local,
         GatewayLimits::default(),
-        store.clone(),
+        Some(store.clone()),
         stop.clone(),
     ));
 
@@ -1868,7 +1804,6 @@ async fn owned_unregistered_device_does_not_fall_back_to_default_ipc() {
         .unwrap();
     let response = http
         .post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({"method":"session.get","params":{"session_id":"sess-orphan"}}))
         .send()
         .await
@@ -1998,8 +1933,7 @@ async fn unified_artifacts_and_observability_rpc_allowlist_enforced() {
 
 #[tokio::test]
 async fn local_access_has_no_login_but_still_rejects_cross_site_and_host_attacks() {
-    let fixture =
-        Fixture::start_access(GatewayLimits::default(), None, Some(WebAccess::Local)).await;
+    let fixture = Fixture::start_access(GatewayLimits::default(), None, WebAccess::Local).await;
     let base = format!("http://{}/", fixture.addr);
     let health = || {
         fixture
@@ -2049,7 +1983,6 @@ async fn local_access_has_no_login_but_still_rejects_cross_site_and_host_attacks
         fixture
             .http
             .post(format!("{base}api/browser/launch"))
-            .bearer_auth(WEB_TOKEN)
             .send()
             .await
             .unwrap()
@@ -2065,7 +1998,7 @@ async fn lan_password_session_refresh_and_logout_never_accept_bearer_as_login() 
     let fixture = Fixture::start_access(
         GatewayLimits::default(),
         None,
-        Some(WebAccess::Lan(Some(account))),
+        WebAccess::Lan(Some(account)),
     )
     .await;
     let base = format!("http://{}/", fixture.addr);
@@ -2081,13 +2014,20 @@ async fn lan_password_session_refresh_and_logout_never_accept_bearer_as_login() 
     );
     assert_eq!(
         health()
-            .bearer_auth(WEB_TOKEN)
+            .bearer_auth(IPC_TOKEN)
             .send()
             .await
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    let panels = || {
+        fixture
+            .http
+            .post(format!("{base}api/panels"))
+            .json(&json!({"method":"panels.catalog","params":{}}))
+    };
+    envelope(panels().send().await.unwrap(), StatusCode::UNAUTHORIZED).await;
     let login = |username: &str, password: &str| {
         fixture
             .http
@@ -2131,6 +2071,21 @@ async fn lan_password_session_refresh_and_logout_never_accept_bearer_as_login() 
             StatusCode::OK
         );
     }
+    envelope(
+        panels().header("cookie", cookie).send().await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    envelope(
+        health()
+            .header("cookie", cookie)
+            .header("host", format!("localhost:{}", fixture.addr.port()))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
     assert_eq!(
         health()
             .header("cookie", cookie)

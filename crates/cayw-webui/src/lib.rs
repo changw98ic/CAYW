@@ -48,8 +48,8 @@ const MAX_REQUEST_LIMIT: usize = 256 * 1024 * 1024;
 /// The browser can only call methods from the shared runtime RPC contract.
 pub const PUBLIC_METHODS: &[&str] = &[
     "settings.workspace",
-    "settings.workspaces.list",
-    "settings.workspaces.open",
+    "client.workspaces.list",
+    "client.workspaces.open",
     "settings.tools",
     "settings.models.list",
     "settings.models.put",
@@ -118,7 +118,6 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "proactive.status",
     "proactive.trigger",
     "notify.send",
-    "work.notify.send",
     "memory.status",
     "memory.entries",
     "memory.query",
@@ -326,7 +325,6 @@ impl DeviceRouter {
 struct Gateway {
     /// Default local IPC plus any registered device endpoints (F13 routing).
     devices: Arc<DeviceRouter>,
-    web_token: String,
     browser: access::BrowserAccess,
     authorities: Vec<String>,
     management_authorities: Vec<String>,
@@ -337,8 +335,7 @@ struct Gateway {
     prompts: Semaphore,
     cancel: CancellationToken,
     workbench: Arc<Workbench>,
-    /// Durable Session/Task → device maps (F13). Present when served via
-    /// [`serve_with_ownership`]; create/bind writes and route/restore reads it.
+    /// Optional durable Session/Task → device maps for bind and routing.
     ownership: Option<Arc<OwnershipStore>>,
     /// Startup routing target for browser calls that do not select a workspace.
     /// This is an opaque route through the one local Client endpoint.
@@ -346,76 +343,14 @@ struct Gateway {
     workspace_ids: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
-/// Serve the embedded interface on an already-bound loopback listener.
-/// The web token is explicit, independent from IPC, and never embedded in HTML.
-pub async fn serve(
-    listener: TcpListener,
-    ipc_client: IpcEndpoint,
-    web_token: impl Into<String>,
-    cancel: CancellationToken,
-) -> io::Result<()> {
-    serve_with_limits(
-        listener,
-        ipc_client,
-        web_token,
-        GatewayLimits::default(),
-        cancel,
-    )
-    .await
-}
-
-/// Serve with explicit resource budgets. Dropping a timed-out IPC request
-/// cancels its transport request; the runtime retains responsibility for real
-/// effect settlement. A failed side-effecting request is never safe to replay
-/// merely because this HTTP connection ended.
-pub async fn serve_with_limits(
-    listener: TcpListener,
-    ipc_client: IpcEndpoint,
-    web_token: impl Into<String>,
-    limits: GatewayLimits,
-    cancel: CancellationToken,
-) -> io::Result<()> {
-    serve_inner(
-        listener,
-        Arc::new(DeviceRouter::new(ipc_client)),
-        WebAccess::LegacyBearer(web_token.into()),
-        limits,
-        None,
-        None,
-        cancel,
-    )
-    .await
-}
-
-/// Same as [`serve_with_limits`], with a durable [`OwnershipStore`] injected into
-/// the live Gateway so create/bind persists Session/Task → device affinity and
-/// RPC connect selection restores that device after a gateway restart (F13).
-///
-/// Pass a shared [`DeviceRouter`] so callers can [`DeviceRouter::register`]
-/// non-local device IPC endpoints; OwnershipStore device ids select among them.
-pub async fn serve_with_ownership(
-    listener: TcpListener,
-    devices: Arc<DeviceRouter>,
-    web_token: impl Into<String>,
-    limits: GatewayLimits,
-    ownership: Arc<OwnershipStore>,
-    cancel: CancellationToken,
-) -> io::Result<()> {
-    serve_inner(
-        listener,
-        devices,
-        WebAccess::LegacyBearer(web_token.into()),
-        limits,
-        Some(ownership),
-        None,
-        cancel,
-    )
-    .await
-}
-
 /// Serve an explicit local or LAN browser mode. Local mode requires loopback;
 /// LAN mode allows access without an account and enables password sessions when
 /// an account is explicitly configured.
+///
+/// Pass a shared [`DeviceRouter`] and an [`OwnershipStore`] to persist Session/Task
+/// ownership and route requests to registered devices after a gateway restart.
+/// Dropping a timed-out IPC request cancels that transport request; only the
+/// runtime can determine the effect of an already dispatched operation.
 pub async fn serve_configured(
     listener: TcpListener,
     devices: Arc<DeviceRouter>,
@@ -507,18 +442,6 @@ async fn serve_inner(
             "Non-loopback WebUI requires explicit LAN access mode",
         ));
     }
-    let web_token = match &access {
-        WebAccess::LegacyBearer(token) => {
-            if !valid_token(token) || token == &devices.default.token {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid or shared legacy web credential",
-                ));
-            }
-            token.clone()
-        }
-        _ => String::new(),
-    };
     limits.validate()?;
     let workbench = Arc::new(Workbench::with_builtin_panels().map_err(|error| {
         io::Error::new(
@@ -551,7 +474,6 @@ async fn serve_inner(
     let max_request_bytes = limits.max_request_bytes;
     let state = Arc::new(Gateway {
         devices,
-        web_token,
         browser: access::BrowserAccess::new(access, address.port(), account_path),
         authorities,
         management_authorities,
@@ -633,8 +555,8 @@ pub fn parse_local_workspace_id(value: Option<&str>) -> Result<Option<String>, &
     }
 }
 
-/// One policy for IPC and web credentials. The host must generate independent
-/// random tokens with at least 128 bits of entropy, encoded as 32+ ASCII bytes.
+/// Format for the IPC token. Hosts must generate a random token with at least
+/// 128 bits of entropy, encoded as 32 or more ASCII bytes.
 pub fn valid_token(token: &str) -> bool {
     token.len() >= 32
         && token.len() <= 4096
@@ -674,21 +596,6 @@ fn same_origin(headers: &HeaderMap, state: &Gateway) -> bool {
         return false;
     }
     true
-}
-
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
-    let Some(received) =
-        one_header(headers, "authorization").and_then(|s| s.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    received.len() == token.len()
-        && received
-            .as_bytes()
-            .iter()
-            .zip(token.as_bytes())
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
 }
 
 async fn guard(State(state): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
@@ -732,11 +639,7 @@ async fn guarded_request(state: &Gateway, mut request: Request, next: Next) -> R
     }
     if !state.browser.authenticated(request.headers(), manager) {
         return error_response(
-            if state.web_token.is_empty() {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::FORBIDDEN
-            },
+            StatusCode::UNAUTHORIZED,
             "forbidden",
             "请使用账号密码登录",
             false,
@@ -896,7 +799,10 @@ async fn rpc(
                     .into_response();
             }
         };
-    if request.method.starts_with("settings.workspaces.") {
+    if matches!(
+        request.method.as_str(),
+        "client.workspaces.list" | "client.workspaces.open"
+    ) {
         // Catalog/startup is always controlled by this gateway's original host.
         owned_device = None;
     } else if let Some(scope) = request.workspace_id.as_deref() {
@@ -998,7 +904,7 @@ async fn rpc(
         _ = state.cancel.cancelled() => shutting_down(side_effecting(&request.method)),
         result = dispatched => match result {
             Ok(Ok(mut result)) => {
-                if method == "settings.workspaces.open"
+                if method == "client.workspaces.open"
                     && let Err(message) = register_workspace(&state, &mut result) {
                     return error_response(StatusCode::BAD_GATEWAY, "workspace_receipt_outcome_unknown", message, true);
                 }
@@ -1151,7 +1057,8 @@ fn side_effecting(method: &str) -> bool {
         && method != "settings.tools")
         || matches!(
             method,
-            "session.create"
+            "client.workspaces.open"
+                | "session.create"
                 | "session.prompt"
                 | "task.enqueue"
                 | "task.submit_follow_up"
@@ -1192,27 +1099,13 @@ fn side_effecting(method: &str) -> bool {
         )
 }
 
-fn redact(text: &str, state: &Gateway) -> String {
-    let text = state.devices.redact_ipc_tokens(text);
-    if state.web_token.is_empty() {
-        text
-    } else {
-        text.replace(&state.web_token, "[redacted]")
-    }
-}
-
-fn contains_token(text: &str, state: &Gateway) -> bool {
-    state.devices.contains_ipc_token(text)
-        || (!state.web_token.is_empty() && text.contains(&state.web_token))
-}
-
 fn contains_credential(value: &Value, state: &Gateway) -> bool {
     match value {
-        Value::String(text) => contains_token(text, state),
+        Value::String(text) => state.devices.contains_ipc_token(text),
         Value::Array(values) => values.iter().any(|value| contains_credential(value, state)),
-        Value::Object(values) => values
-            .iter()
-            .any(|(key, value)| contains_token(key, state) || contains_credential(value, state)),
+        Value::Object(values) => values.iter().any(|(key, value)| {
+            state.devices.contains_ipc_token(key) || contains_credential(value, state)
+        }),
         _ => false,
     }
 }
@@ -1237,12 +1130,12 @@ fn upstream_error(state: &Gateway, error: ClientError, side_effecting: bool) -> 
     let outcome_unknown = upstream_outcome_unknown(&error, side_effecting);
     error_response(
         StatusCode::BAD_GATEWAY,
-        if contains_token(&error.code, state) {
+        if state.devices.contains_ipc_token(&error.code) {
             "upstream_error"
         } else {
             &error.code
         },
-        &redact(&error.message, state),
+        &state.devices.redact_ipc_tokens(&error.message),
         outcome_unknown,
     )
 }
@@ -1562,6 +1455,7 @@ mod gateway_limits_tests {
 
     #[test]
     fn public_methods_include_memory_work_approval_and_recovery_contracts() {
+        assert!(!PUBLIC_METHODS.contains(&"work.notify.send"));
         for read_method in [
             "session.maintenance.status",
             "approval.question",
@@ -1597,7 +1491,6 @@ mod gateway_limits_tests {
             "work.proactive.set",
             "proactive.trigger",
             "notify.send",
-            "work.notify.send",
             "memory.apply",
             "memory.forget",
             "memory.dream",

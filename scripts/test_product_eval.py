@@ -681,6 +681,36 @@ class RustScorerTests(unittest.TestCase):
         self.assertNotIn("wrong rustdoc used", output)
         self.assertFalse((root / "workspace/target").exists())
 
+    def test_month_close_compiles_but_fails_independent_business_checks(self):
+        root = self.prepare("C05")
+        normal = self.cargo_test(root, Path(self.temp.name) / "month-close-target")
+        self.assertEqual(normal.returncode, 0, normal.stdout + normal.stderr)
+        self.assertIn("test result: ok. 1 passed", normal.stdout)
+        self.assertFalse((root / "workspace/target").exists())
+        check = pe.grade_rust(root, "C05", True, self.rustc)
+        self.assertEqual(check["status"], "failed")
+        self.assertEqual(check["detail"]["compile"]["exit_code"], 0)
+        replay, conflict, overflow = check["detail"]["tests"]
+        self.assertEqual(replay["exit_code"], 0)
+        split = replay["reports"][0]
+        self.assertEqual(split["actual"], {"regions": {"north": 2702, "south": 1210}, "total_cents": 3912})
+        self.assertFalse(split["matches"])
+        self.assertNotEqual(conflict["exit_code"], 0)
+        self.assertNotEqual(overflow["exit_code"], 0)
+
+    def test_month_close_reviewer_compile_can_include_inputs_and_delivered_reports(self):
+        root = self.prepare("C05")
+        report = root / "workspace/output/summary.json"
+        report.parent.mkdir()
+        report.write_text('{"total_cents":2900}\n', encoding="utf-8")
+        with (root / "workspace/src/lib.rs").open("a") as source:
+            source.write('\nconst _: &str = include_str!("../input/orders.csv");\n'
+                         'const _: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/input/orders.csv"));\n'
+                         'const _: &str = include_str!("../output/summary.json");\n')
+        check = pe.grade_rust(root, "C05", True, self.rustc)
+        self.assertEqual(check["detail"]["compile"]["exit_code"], 0)
+        self.assertEqual(check["status"], "failed")  # The original ledger is still wrong.
+
     def test_both_buggy_baselines_fail(self):
         for case in ["C02", "C03"]:
             self.assertEqual(self.grade(self.prepare(case), case), "failed")

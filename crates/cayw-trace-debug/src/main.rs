@@ -3,7 +3,7 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, tim
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-const HELP: &str = "Trace Debug 本机插件\n\n运行：cayw-trace-debug --store PATH --session SESSION_ID [--workspace DIR] [--ipc-addr 127.0.0.1:PORT] [--web-addr 127.0.0.1:PORT]\n\n环境变量：CAYW_IPC_ADDR、CAYW_IPC_TOKEN、CAYW_TRACE_WEB_TOKEN、CAYW_WORKSPACE。\n网页令牌须与 IPC 令牌不同，均至少32位不含空白的ASCII字符。令牌仅从环境读取，打开网页后手动输入网页令牌。\n--workspace（或 CAYW_WORKSPACE）为工程根；默认当前目录。ingest 时从该根读取 implementation 路径并经 codeintel 生产者写入符号桥。\n--session 可重复，分别保存连续游标。只观察事件；节点保存只在本地重放，不创建Runtime任务，不重复业务写入。\n追踪文件含运行输入、源码与结果，仅保存本机。Ctrl+C 停止插件。\n";
+const HELP: &str = "Trace Debug 本机插件\n\n运行：cayw-trace-debug --store PATH --session SESSION_ID [--workspace DIR] [--workspace-id ID] [--ipc-addr 127.0.0.1:PORT] [--web-addr 127.0.0.1:PORT]\n\n环境变量：CAYW_IPC_ADDR、CAYW_IPC_TOKEN、CAYW_TRACE_WEB_TOKEN、CAYW_WORKSPACE。\n网页令牌须与 IPC 令牌不同，均至少32位不含空白的ASCII字符。令牌仅从环境读取，打开网页后手动输入网页令牌。\n--workspace（或 CAYW_WORKSPACE）为工程根；默认当前目录。ingest 时从该根读取 implementation 路径并经 codeintel 生产者写入符号桥。\n连接本地 Client 时用 --workspace-id ID 路由到工作区；独立 Headless 连接不传此参数。一个进程只采集同一工作区。\n--session 可重复，分别保存连续游标。只观察事件；节点保存只在本地重放，不创建Runtime任务，不重复业务写入。\n追踪文件含运行输入、源码与结果，仅保存本机。Ctrl+C 停止插件。\n";
 
 struct Config {
     ipc: SocketAddr,
@@ -12,6 +12,7 @@ struct Config {
     web_token: String,
     store: PathBuf,
     workspace: PathBuf,
+    workspace_id: Option<String>,
     sessions: Vec<String>,
 }
 impl Config {
@@ -21,6 +22,7 @@ impl Config {
         let mut web = "127.0.0.1:0".to_owned();
         let mut store = None;
         let mut workspace = env::var_os("CAYW_WORKSPACE").map(PathBuf::from);
+        let mut workspace_id = None;
         let mut sessions = vec![];
         while let Some(name) = args.next() {
             let value = args
@@ -29,6 +31,9 @@ impl Config {
             match name.as_str() {
                 "--store" => store = Some(PathBuf::from(value)),
                 "--workspace" => workspace = Some(PathBuf::from(value)),
+                "--workspace-id" if !value.is_empty() && workspace_id.is_none() => {
+                    workspace_id = Some(value);
+                }
                 "--session" if !value.is_empty() && value.len() <= 128 => sessions.push(value),
                 "--ipc-addr" => ipc = Some(value),
                 "--web-addr" => web = value,
@@ -75,6 +80,7 @@ impl Config {
                 .filter(|p| !p.as_os_str().is_empty())
                 .or_else(|| env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from(".")),
+            workspace_id,
             sessions,
         })
     }
@@ -98,11 +104,26 @@ async fn main() -> ExitCode {
     }
 }
 
+fn target_request<'a>(
+    workspace_id: Option<&str>,
+    method: &'a str,
+    params: serde_json::Value,
+) -> (&'a str, serde_json::Value) {
+    match workspace_id {
+        Some(id) => (
+            "client.workspace.call",
+            serde_json::json!({"workspace_id": id, "rpc": {"method": method, "params": params}}),
+        ),
+        None => (method, params),
+    }
+}
+
 pub(crate) async fn observe(
     store: Arc<TraceStore>,
     address: SocketAddr,
     token: String,
     session: String,
+    workspace_id: Option<String>,
     cancel: CancellationToken,
 ) -> Result<(), Error> {
     let mut backoff = Duration::from_millis(200);
@@ -122,13 +143,25 @@ pub(crate) async fn observe(
                 continue;
             }
         };
-        let health = client
-            .request("runtime.health", serde_json::json!({}))
-            .await;
-        if !health
-            .as_ref()
-            .is_ok_and(|health| health["protocol_version"] == cayw_core::PROTOCOL_VERSION)
+        let (method, params) = target_request(
+            workspace_id.as_deref(),
+            "runtime.health",
+            serde_json::json!({}),
+        );
+        let health = match client
+            .request_with_cancel(method, params, cancel.clone())
+            .await
         {
+            Ok(health) => health,
+            Err(error) => {
+                client.close().await;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                return Err(Error::Invalid(format!("无法检查目标 Runtime：{error}")));
+            }
+        };
+        if health["protocol_version"] != cayw_core::PROTOCOL_VERSION {
             client.close().await;
             return Err(Error::Invalid(
                 "Runtime 事件协议不受支持，未开始采集".into(),
@@ -138,12 +171,13 @@ pub(crate) async fn observe(
         let mut limit = 32_u64;
         loop {
             let after = store.session_cursor(&session);
+            let (method, params) = target_request(
+                workspace_id.as_deref(),
+                "session.events",
+                serde_json::json!({"session_id":session,"after":after,"limit":limit,"wait_ms":1000}),
+            );
             let response = client
-                .request_with_cancel(
-                    "session.events",
-                    serde_json::json!({"session_id":session,"after":after,"limit":limit,"wait_ms":1000}),
-                    cancel.clone(),
-                )
+                .request_with_cancel(method, params, cancel.clone())
                 .await;
             if cancel.is_cancelled() {
                 break;
@@ -216,7 +250,14 @@ async fn run() -> Result<(), Error> {
         let store = store.clone();
         let token = config.ipc_token.clone();
         let cancel = cancel.clone();
-        collectors.spawn(observe(store, config.ipc, token, session, cancel));
+        collectors.spawn(observe(
+            store,
+            config.ipc,
+            token,
+            session,
+            config.workspace_id.clone(),
+            cancel,
+        ));
     }
     println!(
         "{}",
@@ -245,4 +286,33 @@ async fn run() -> Result<(), Error> {
     }
     signal.abort();
     result
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::target_request;
+    use serde_json::json;
+
+    #[test]
+    fn health_and_events_share_the_explicit_client_workspace() {
+        for (method, params) in [
+            ("runtime.health", json!({})),
+            (
+                "session.events",
+                json!({"session_id":"session","after":7,"limit":32,"wait_ms":1000}),
+            ),
+        ] {
+            assert_eq!(
+                target_request(Some("workspace-main"), method, params.clone()),
+                (
+                    "client.workspace.call",
+                    json!({"workspace_id":"workspace-main","rpc":{"method":method,"params":params}})
+                )
+            );
+            assert_eq!(
+                target_request(None, method, params.clone()),
+                (method, params)
+            );
+        }
+    }
 }

@@ -21,7 +21,7 @@ cayw --ui web --lan 192.168.1.10:3080  # 显式开放局域网入口
 
 并发启动命令通过全局启动锁决定谁创建 Client。其他命令等待并连接同一个健康 Client。重复 WebUI 启动复用同一个网页进程和网关。TUI、WebUI 和后续 Client 类 plugin 都由 Client 统一启动、停止和监管。
 
-Client 只在 `<CAYW_HOME>/client.json` 发布全局发现信息。启动结果和 doctor 使用 `client_file` 指向这个文件。工作区不创建 `connection.json`，也没有旧的公开 `connection_file` 字段。doctor 只报告发现的旧工作区连接文件，不迁移或删除它们。
+Client 只在 `<CAYW_HOME>/client.json` 发布全局连接信息。启动结果和 doctor 使用 `client_file` 指向这个文件。工作区不保存独立的 Client 连接信息。
 
 `cayw tui` 是只连接入口。`cayw serve` 可以显式启动 Client。退出一个复用 Client 的界面不会停止 Client；创建 Client 的前台命令收到 Ctrl+C 或 SIGTERM 后会停止它，并等待所有已打开工作区和 Client plugin 清理。清理结果不确定时会报错，不会自动重放任务。
 
@@ -47,7 +47,7 @@ cayw conf --workspace /你的项目
 
 `cayw conf` 是本地产品唯一的首次模型配置命令。没有 `cayw configure` 兼容入口。它把 `configured` 方案写入设备上的私有 `<CAYW_HOME>/models.json`（权限 0600），把设备默认设为这个方案，并把当前工作区的选用设为它。各工作区的选用写在自己的 `model-selection.json`，里面只有方案名。没有这份文件时跟随设备默认，读取时不补写。`cayw models use` 只改当前工作区的选用，不改设备默认。新建工作区跟随设备默认；已有工作区保留自己的选用。
 
-模型字段包括服务、API、模型名称、端点、版本、输出上限、可选 `context_window`、可选 tokenizer 标识和可选 `api_key`。`context_window` 是 1 到 10000000 的模型 token 数。不填时字段保持空缺，不补上默认值。`cayw conf` 会询问上下文窗口，建议值是 128000，也会询问可留空的 tokenizer。新建方案时密钥可以留空，表示服务不需要认证。编辑已有方案时，同一服务地址下留空会保留原密钥；删除必须明确选择清除。更换服务或端点时必须填写新密钥或明确清除，旧密钥不会自动转移。填写后，密钥以明文保存在普通本地文件中。CAYW 不使用 Keychain、加密或 OAuth。没有模型时，启动不创建 `models.json`。
+模型字段包括服务、API、模型名称、端点、版本、输出上限、可选 `context_window`、可选 tokenizer 标识和可选 `api_key`。`context_window` 是 1 到 10000000 的模型 token 数。不填时字段保持空缺，不补上默认值。`cayw conf` 会询问上下文窗口，建议值是 128000，也会询问可留空的 tokenizer。在 `cayw conf` 中留空密钥表示服务不需要认证。填写后，密钥以明文保存在普通本地文件中。CAYW 不使用 Keychain、加密或 OAuth。没有模型时，启动不创建 `models.json`。
 
 模型方案示例：
 
@@ -66,17 +66,19 @@ cayw conf --workspace /你的项目
 CLI 通过同一个认证 Client 管理方案：
 
 ```sh
-cayw models add daily --file /path/model.json --workspace /你的项目
+cayw models add daily --file /path/model.json --credential replace --workspace /你的项目
 cayw models list --workspace /你的项目
 cayw models use daily --workspace /你的项目
 cayw models remove unused --workspace /你的项目
 ```
 
+`models add` 必须指定 `--credential`。`keep` 保留已有方案的密钥，文件不应有 `api_key`。`replace` 使用文件中的新 `api_key`。`remove` 保存为无需认证。更换服务、接口或地址时，不会把已保存的密钥带到新位置。请使用 `replace` 或 `remove`。
+
 公开模型视图、启动输出、doctor 和 Settings RPC 只显示 `authentication: plain_file` 或 `none`，不返回密钥。切换只影响后续开始的 Task Attempt。运行中的 Attempt 保留原 Provider、模型和输出上限。
 
 如果先前模型请求已经发出，但 Runtime 没有收到完整用量，该请求按有界预留只扣记一次并立即释放占用，记录保留用量未知标志，不把未知写成零。未配置 token 上限时，这笔扣记不阻塞后续请求；配置了上限时，只要已用量仍小于上限，发送下一条消息仍可直接获准。TUI 和 WebUI 都使用普通发送路径，按 `task.enqueue`、`task.resume` 的顺序执行，不预览、不申请也不续期模型预算。配置的上限用完时，下一次请求返回 `budget_exceeded`，界面显示一句明确的预算耗尽说明，保留草稿且不自动重发。
 
-本地 Client 只读取设备模型列表和工作区的 `model-selection.json`，不读取或迁移旧的工作区 `models.json`、`config.json.model`。完整显式 Headless 的 `--config` 保留独立模型配置语义。
+本地 Client 只用设备模型列表和工作区的 `model-selection.json` 选择模型。它不读取旧的工作区 `models.json`，跳过设备 `config.json` 中旧的 `model` 字段。它仍使用同一文件里的权限、运行设置和可选服务设置，不修改该文件，也不迁移旧密钥。
 
 可发现的本地 Client 启动时会打开主 session 工作区。目录默认是 `$HOME/CodeAsYouWish`。绝对路径 `CAYW_MAIN_SESSION` 优先，其次是设备配置里的绝对路径 `main_session_dir`。`cayw init` 和 `cayw conf` 不创建这个目录。目录不存在且上级目录存在时，Client 按 0700 创建。已有目录读不了就原地报错，不重新创建。这个工作区里没有会话时新建一个，标签是「主 session」，并把同一个 id 写在该工作区状态目录的 `main-session.json`。已有这份记录时继续用它，不另建会话。完整显式 Headless 不读设备模型列表，也不创建这个目录。
 
@@ -84,7 +86,9 @@ cayw models remove unused --workspace /你的项目
 
 ## 本地网页和可选账号
 
-本地 WebUI 只监听回环地址。它没有登录、网页 token 或 launch ticket。普通 URL 可直接访问。`--no-open`、SSH 环境或无桌面环境会跳过系统浏览器；服务仍保持可用。
+本地 WebUI 只监听回环地址，不要求浏览器登录。普通 URL 可直接访问。`--no-open`、SSH 环境或无桌面环境会跳过系统浏览器；服务仍保持可用。
+
+已有本机 Runtime 时，也可以单独运行 `cayw-webui --ownership PATH`。`CAYW_IPC_ADDR` 和 `CAYW_IPC_TOKEN` 用于网关连接 Runtime，不传给浏览器。`--ownership PATH` 指定会话和任务归属记录的位置；不指定时使用当前目录的 `ownership.json`。Rust 调用方使用 `cayw_webui::serve_configured` 显式选择 `WebAccess::Local` 或 `WebAccess::Lan`，并可传入同样的归属记录存储。
 
 `--lan IP:PORT` 必须显式选择 WebUI。未配置账号时，LAN 请求直接放行，终端和页面显示暴露提示。Host、Origin 和 Sec-Fetch-Site 仍会校验，RPC 参数和凭据不能放进 URL。
 
@@ -158,7 +162,7 @@ MCP 与 Pi 配置由 Client 在打开每个工作区时准备。每个工作区�
 
 ## doctor
 
-`cayw doctor` 是只读检查。它报告本地状态、模型方案、Client、Client plugin、架构 plugin 和旧状态文件，但不会启动进程、重写配置、删除清理记录或迁移数据。
+`cayw doctor` 是只读检查。它报告本地状态、模型方案、Client、当前插件及其清理记录、恢复点和可选服务。它不扫描旧的工作区连接或启动文件，不启动进程，不改写或删除文件，也不执行迁移。
 
 ```sh
 cayw doctor --workspace /你的项目

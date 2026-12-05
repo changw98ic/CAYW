@@ -4,7 +4,8 @@
 // node scripts/validate-workspace-switch-browser.mjs BIN_DIRECTORY NEW_EVIDENCE_DIR
 import assert from 'node:assert/strict';
 import {spawn, execFileSync} from 'node:child_process';
-import {mkdir, readFile, writeFile, access} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {mkdir, writeFile} from 'node:fs/promises';
 import {resolve, join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
@@ -31,19 +32,37 @@ async function stop(child) { if(child.exitCode===null){ child.kill('SIGINT'); co
 async function until(fn) { const deadline=Date.now()+30000; while(true){const result=await fn();if(result)return result;assert(Date.now()<deadline,'state transition timed out');await delay(30);} }
 const {chromium} = await import(process.env.CAYW_PLAYWRIGHT_MODULE || 'playwright');
 let browser; const checks=[]; const receipts={};
+let providerRequests=0;
+// Hold the synthetic model response until shutdown. The real Runtime must be
+// executing the original task before we switch; no approval policy is involved.
+const provider=createServer((request,response)=>{
+  if(request.method!=='POST' || request.url!=='/v1/chat/completions') {
+    response.writeHead(404).end();
+    return;
+  }
+  request.on('end',()=>{providerRequests++;});
+  request.resume();
+});
 try {
-  const app = await launch(['start','--ui','web','--no-open','--offline','--workspace',roots.A]);
+  provider.listen(0,'127.0.0.1');
+  await once(provider,'listening');
+  await writeFile(join(env.CAYW_HOME,'models.json'),JSON.stringify({
+    default:'switch-fixture',
+    models:{'switch-fixture':{service:'openai',api:'chat_completions',id:'switch-fixture',
+      base_url:`http://127.0.0.1:${provider.address().port}/v1`,api_version:'v1',max_output_tokens:1024}},
+  }),{mode:0o600,flag:'wx'});
+  const app = await launch(['start','--ui','web','--no-open','--workspace',roots.A]);
   async function rpc(method,params={},workspace_id='local',good=true) {
     const response=await fetch(app.ready.url+'api/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,params,workspace_id})});
     const body=await response.json();
     if(good){assert(response.ok,JSON.stringify(body));assert('result' in body);return body.result;}
     assert(body.error,JSON.stringify(body));return body.error;
   }
-  const catalog=await rpc('settings.workspaces.list');
+  const catalog=await rpc('client.workspaces.list');
   const id = name=>catalog.workspaces.find(item=>item.path===roots[name]).id;
   assert.equal(id('A'),'local');
-  assert.equal((await rpc('settings.workspaces.open',{id:'/unregistered/arbitrary/path'},'local',false)).outcome_unknown,false);
-  assert.equal((await rpc('settings.workspaces.open',{id:'local',path:'/etc'},'local',false)).outcome_unknown,false);
+  assert.equal((await rpc('client.workspaces.open',{id:'/unregistered/arbitrary/path'},'local',false)).outcome_unknown,false);
+  assert.equal((await rpc('client.workspaces.open',{id:'local',path:'/etc'},'local',false)).outcome_unknown,false);
   checks.push('only registered opaque IDs accepted; arbitrary paths/extra fields rejected');
   browser=await chromium.launch({headless:true,...(process.env.CAYW_CHROMIUM?{executablePath:process.env.CAYW_CHROMIUM}:{})});
   const page=await browser.newPage({viewport:{width:1280,height:900}});const errors=[];const requests=[];
@@ -57,10 +76,12 @@ try {
   checks.push('conversation page has no editor, trace, settings, or event log');
   await page.locator('#session-label').fill('A in-flight');await page.locator('#create-button').click();
   await page.locator('#session-title').filter({hasText:'A in-flight'}).waitFor();
-  await page.locator('#prompt').fill('Wait for exact file approval');await page.locator('#send-button').click();
+  const prompt='Keep the original task running during workspace switch';
+  await page.locator('#prompt').fill(prompt);await page.locator('#send-button').click();
   const aSession=(await until(async()=>{const list=await rpc('session.list');return list.find(s=>s.label==='A in-flight');})).id;
-  await until(async()=>{const s=await rpc('session.get',{session_id:aSession});return s.pending_approvals.length>0;});
-  const aTask=(await rpc('session.tasks',{session_id:aSession}))[0];assert(['running','waiting_approval'].includes(aTask.state));
+  await until(()=>providerRequests>0);
+  const [aTask]=await rpc('session.tasks',{session_id:aSession});
+  assert.equal(aTask.state,'running');
   receipts.original_task={id:aTask.id,worker_id:aTask.worker_id,attempt_id:aTask.attempt_id,fence:aTask.fence};
   await page.locator('#workspace-choice').selectOption(id('B'));await page.locator('#switch-workspace').click();
   await page.locator('#workspace-switch-status').filter({hasText:roots.B}).waitFor();
@@ -70,7 +91,7 @@ try {
   assert.equal(aAfter.state,aTask.state);assert.equal(aAfter.cancel_requested,false);
   assert.equal((await rpc('session.get',{session_id:aSession},id('B'),false)).code,'workspace_mismatch');
   assert.equal((await rpc('task.resume',{task_id:aTask.id},id('B'),false)).code,'workspace_mismatch');
-  const reusedB=await rpc('settings.workspaces.open',{id:id('B')});
+  const reusedB=await rpc('client.workspaces.open',{id:id('B')});
   assert.equal(reusedB.reused,true);assert.equal(reusedB.id,id('B'));assert(!('ipc_addr' in reusedB));
   checks.push('switch A to Client-routed B keeps original running Task/Attempt/fence and request; repeat open reuses runtime; cross-workspace requests rejected');
   await page.locator('#session-label').fill('B isolated');await page.locator('#create-button').click();
@@ -80,17 +101,21 @@ try {
   await page.locator('#workspace-choice').selectOption('local');await page.locator('#switch-workspace').click();
   await page.locator('#workspace-switch-status').filter({hasText:roots.A}).waitFor();
   await page.locator('#session-title').filter({hasText:'A in-flight'}).waitFor();
-  await page.locator('#messages .approval-question').waitFor({state:'visible'});
-  assert.equal(requests.filter(r=>r.method==='task.resume').length,1,'switching does not replay or replace resume');
-  assert.equal(requests.find(r=>r.method==='task.resume').workspace_id,'local');
+  await page.locator('#messages .user').filter({hasText:prompt}).waitFor();
+  assert.deepEqual(requests.filter(r=>r.method==='task.resume'),[
+    {method:'task.resume',workspace_id:'local',session_id:undefined,task_id:aTask.id},
+  ],'switching does not replay or replace resume');
+  assert.equal(providerRequests,1,'switching does not replay the model request');
   await page.locator('#cancel-button').click();
   const terminal = await until(async()=>{const task=await rpc('task.get',{task_id:aTask.id});return ['failed','cancelled','completed','interrupted','outcome_unknown'].includes(task.state) ? task : null;});
   assert.equal(terminal.state,'cancelled'); receipts.cancelled_task_state = terminal.state;
-  await assert.rejects(access(join(roots.A,'cayw-demo.txt')));
-  checks.push('switch back restores original session/approval; only original task resumes, explicit cancellation prevents file effect');
+  assert.deepEqual(requests.filter(r=>r.method==='session.cancel'),[
+    {method:'session.cancel',workspace_id:'local',session_id:aSession,task_id:aTask.id},
+  ]);
+  checks.push('switch back restores the original conversation; the original running task is not replayed and can be cancelled');
   await page.locator('#workspace-choice').selectOption(id('C'));await page.locator('#switch-workspace').click();
   await page.locator('#workspace-switch-status').filter({hasText:roots.C}).waitFor();
-  const reusedC=await rpc('settings.workspaces.open',{id:id('C')});assert(reusedC.reused);assert.equal(reusedC.id,id('C'));assert(!('ipc_addr' in reusedC));
+  const reusedC=await rpc('client.workspaces.open',{id:id('C')});assert(reusedC.reused);assert.equal(reusedC.id,id('C'));assert(!('ipc_addr' in reusedC));
   checks.push('browser switches to Client-routed C and reuses its Runtime without a workspace connection endpoint');
   assert.deepEqual(errors,[]);
   await browser.close();browser=null;await stop(app.child);
@@ -105,6 +130,12 @@ try {
   await writeFile(join(out,'summary.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report));
 } finally {
   await browser?.close();
-  for(const child of children.reverse())await stop(child);
-  await writeFile(join(out,'process.stderr'),logs.map(read=>read()).join('\n'));
+  try {
+    for(const child of children.reverse())await stop(child);
+  } finally {
+    const closed=new Promise(accept=>provider.close(accept));
+    provider.closeAllConnections();
+    await closed;
+    await writeFile(join(out,'process.stderr'),logs.map(read=>read()).join('\n'));
+  }
 }

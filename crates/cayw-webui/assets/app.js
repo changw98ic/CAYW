@@ -107,7 +107,7 @@ const attemptTerminalLease = (id, record) => {
   return lease?.session_id === id && sameLease(lease, record.attempt) ? lease : null;
 };
 const readMethods = new Set([
-  'settings.workspace', 'settings.workspaces.list', 'settings.tools', 'settings.models.list', 'settings.plugins.list',
+  'settings.workspace', 'client.workspaces.list', 'settings.tools', 'settings.models.list', 'settings.plugins.list',
   'runtime.health',
   'session.list',
   'session.get',
@@ -142,7 +142,7 @@ export class RpcError extends Error {
     this.code = code;
     this.outcome_unknown = outcomeUnknown;
     this.status = status;
-    this.auth = status === 401 || (status === 403 && (code === 'forbidden' || code === 'unauthorized'));
+    this.auth = status === 401;
   }
 }
 
@@ -589,7 +589,7 @@ function boot() {
       try { payload = await response.json(); } catch { throw new RpcError('invalid_response', '网关返回了无效 JSON；当前请求不会自动重发。', !readMethods.has(method), response.status); }
       if (!response.ok || payload?.error) {
         const detail = payload?.error;
-        throw new RpcError(typeof detail?.code === 'string' ? detail.code : 'http_error', detail?.code === 'forbidden' && response.status === 403 ? '登录已失效，请重新输入账号密码。' : detail?.message ?? `请求失败（HTTP ${response.status}）。`, typeof detail?.outcome_unknown === 'boolean' ? detail.outcome_unknown : !readMethods.has(method), response.status);
+        throw new RpcError(typeof detail?.code === 'string' ? detail.code : 'http_error', detail?.message ?? `请求失败（HTTP ${response.status}）。`, typeof detail?.outcome_unknown === 'boolean' ? detail.outcome_unknown : !readMethods.has(method), response.status);
       }
       if (!object(payload) || !Object.hasOwn(payload, 'result')) throw new RpcError('invalid_response', '网关响应缺少 result；当前请求不会自动重发。', !readMethods.has(method), response.status);
       return payload.result;
@@ -1198,11 +1198,11 @@ function boot() {
   async function activateLaunchWorkspace() {
     const requested = workspaceIdFromHash(window.location?.hash ?? '');
     if (!requested) return;
-    const catalog = await rpc('settings.workspaces.list', {}, null);
+    const catalog = await rpc('client.workspaces.list', {}, null);
     const entry = array(catalog?.workspaces).find(workspace => workspace?.id === requested);
     if (!entry) throw new RpcError('workspace_unavailable', '链接指定的工作区尚未登记。请先运行 cayw init --workspace DIR。', false);
     if (entry.state === 'unavailable') throw new RpcError('workspace_unavailable', '链接指定的工作区目录当前不可用。', false);
-    const opened = await rpc('settings.workspaces.open', { id: requested }, null);
+    const opened = await rpc('client.workspaces.open', { id: requested }, null);
     if (opened?.id !== requested) throw new RpcError('invalid_response', 'Client 返回了不同的工作区；页面未继续。', true);
     workspaceId = requested;
   }
@@ -1276,7 +1276,7 @@ function boot() {
   async function refreshWorkspaceCatalog() {
     const status = $('workspace-switch-status');
     try {
-      const catalog = await rpc('settings.workspaces.list');
+      const catalog = await rpc('client.workspaces.list');
       if (!Array.isArray(catalog?.workspaces)) throw new Error('当前 Client 未提供工作区目录。');
       mainWorkspaceId = catalog.workspaces.find(workspace => workspace.main_session)?.id || null;
       const active = await rpc('settings.workspace');
@@ -1301,7 +1301,7 @@ function boot() {
     const status = $('workspace-switch-status');
     status.textContent = '正在打开…';
     try {
-      const target = await rpc('settings.workspaces.open', {id:$('workspace-choice').value});
+      const target = await rpc('client.workspaces.open', {id:$('workspace-choice').value});
       if (login !== loginGeneration) return;
       if (typeof target?.id !== 'string' || typeof target?.path !== 'string') throw new Error('工作区打开回执无效，请刷新状态。');
       if (target.id !== workspaceId) {

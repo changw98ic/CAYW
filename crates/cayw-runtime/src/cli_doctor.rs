@@ -1,7 +1,7 @@
 //! Read-only local product diagnostics. Provider endpoints are never contacted.
 use crate::cli_settings;
 use cayw_ipc::Client;
-use cayw_runtime::{HeadlessConfig, local_cli::LocalPaths};
+use cayw_runtime::{HeadlessConfig, LocalConfig, local_cli::LocalPaths};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -24,16 +24,22 @@ pub async fn run(workspace: &Path, explicit_config: Option<&Path>) -> Result<(),
 
     let config_file = explicit_config.unwrap_or(&paths.config_file);
     let mut selected = None;
+    let mut main_session_override = None;
     match config_file.try_exists() {
-        Ok(true) => match HeadlessConfig::load(config_file) {
-            Ok(config) => {
-                if explicit_config.is_some() {
+        Ok(true) => {
+            let result = match explicit_config {
+                Some(path) => HeadlessConfig::load(path).map(|config| {
                     selected = config.model().cloned();
-                }
-                checks.push(ok("configuration", "配置文件可以解析"));
+                }),
+                None => LocalConfig::load(config_file).map(|config| {
+                    main_session_override = config.main_session_dir().map(PathBuf::from);
+                }),
+            };
+            match result {
+                Ok(()) => checks.push(ok("configuration", "配置文件可以解析")),
+                Err(error) => checks.push(failed("configuration", error.to_string())),
             }
-            Err(error) => checks.push(failed("configuration", error.to_string())),
-        },
+        }
         Ok(false) => checks.push(warning("configuration", "配置文件尚不存在")),
         Err(error) => checks.push(failed("configuration", error.to_string())),
     }
@@ -45,7 +51,7 @@ pub async fn run(workspace: &Path, explicit_config: Option<&Path>) -> Result<(),
         }
     }
     let is_main_session = explicit_config.is_none()
-        && cayw_runtime::local_cli::main_session_directory(None)
+        && cayw_runtime::local_cli::main_session_directory(main_session_override.as_deref())
             .ok()
             .and_then(|directory| fs::canonicalize(directory).ok())
             .is_some_and(|directory| directory == paths.workspace);
@@ -101,11 +107,6 @@ pub async fn run(workspace: &Path, explicit_config: Option<&Path>) -> Result<(),
                 "Client 插件清理记录无法读取或校验；UI 插件保持不可用，Client 仍可启动；请修复或删除该记录：{error}"
             ),
         )),
-    }
-
-    match legacy_client_state(&paths) {
-        Ok(check) => checks.push(check),
-        Err(error) => checks.push(failed("legacy_client_state", error.to_string())),
     }
 
     match paths.connect() {
@@ -270,65 +271,6 @@ fn optional_services_check(disabled: Value) -> Value {
         "message":format!("可选服务已禁用：{details}"),
         "disabled_services":disabled,
     })
-}
-
-fn legacy_client_state(paths: &LocalPaths) -> Result<Value, Box<dyn Error>> {
-    let state_dirs = match paths.workspace_state_dirs() {
-        Ok(paths) => paths,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mut entries = Vec::new();
-    for state_dir in state_dirs {
-        let mut count = 0_usize;
-        for entry in fs::read_dir(&state_dir)? {
-            let entry = entry?;
-            count += 1;
-            if count > 512 {
-                return Err(format!(
-                    "工作区状态目录项目过多，未继续扫描：{}",
-                    state_dir.display()
-                )
-                .into());
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let legacy = name == "connection.json"
-                || name == "server.lock"
-                || (name.starts_with("launcher-")
-                    && (name.ends_with(".lock") || name.ends_with(".json")));
-            if !legacy {
-                continue;
-            }
-            let path: PathBuf = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            let kind = if metadata.file_type().is_symlink() {
-                "symlink"
-            } else if metadata.is_file() {
-                "file"
-            } else if metadata.is_dir() {
-                "directory"
-            } else {
-                "other"
-            };
-            entries.push(json!({"path":path,"kind":kind}));
-        }
-    }
-    if entries.is_empty() {
-        Ok(json!({
-            "name":"legacy_client_state",
-            "status":"ok",
-            "message":"没有旧的按工作区连接或 launcher 状态",
-            "entries":entries,
-        }))
-    } else {
-        Ok(json!({
-            "name":"legacy_client_state",
-            "status":"warning",
-            "message":"发现旧的按工作区连接或 launcher 状态；doctor 只报告，不删除",
-            "entries":entries,
-        }))
-    }
 }
 
 fn ok(name: &str, message: impl Into<String>) -> Value {

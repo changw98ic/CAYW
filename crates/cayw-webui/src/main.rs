@@ -43,7 +43,7 @@ impl Config {
                     values.insert("CAYW_WEB_ADDR".into(), value);
                     web_override = true;
                 }
-                "--ownership" | "--ownership-path" => {
+                "--ownership" => {
                     values.insert("CAYW_OWNERSHIP_PATH".into(), value);
                 }
                 "--lan" if lan.is_none() => lan = Some(value),
@@ -277,6 +277,23 @@ mod tests {
         .map(|(k, v)| (k.into(), v.into()))
         .collect()
     }
+    #[test]
+    fn uses_only_the_documented_ownership_flag() {
+        let config = Config::parse(
+            ["--ownership", "test.json"].map(String::from),
+            environment(),
+        )
+        .unwrap();
+        assert_eq!(config.ownership_path, PathBuf::from("test.json"));
+        assert!(
+            Config::parse(
+                ["--ownership-path", "test.json"].map(String::from),
+                environment(),
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn local_default_is_loopback_and_explicit_lan_can_have_no_account() {
         let config = Config::parse([], environment()).unwrap();

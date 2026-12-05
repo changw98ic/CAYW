@@ -1,4 +1,9 @@
-// macOS acceptance for authored or explicitly supplied Vite React/Vue projects.
+// macOS lifecycle acceptance for Vite React/Vue inputs matching the companion
+// browser script's fixture selectors and interactions. Provide both project
+// directories with dependencies already installed; generic Vite samples do not
+// supply this fixture contract.
+// CAYW_EDITOR_VALIDATION_REACT=/path/to/react CAYW_EDITOR_VALIDATION_VUE=/path/to/vue \
+// CAYW_EDITOR_VALIDATION_OUT=/new/evidence node scripts/validate-visual-editor-framework.mjs
 import {spawn, spawnSync, execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdir, readFile, writeFile, cp, readdir} from 'node:fs/promises';
@@ -8,8 +13,15 @@ import {once} from 'node:events';
 import {release} from 'node:os';
 
 if (process.platform !== 'darwin') throw new Error('This acceptance is scoped to macOS.');
+const frameworks=['react','vue'];
+const inputs=Object.fromEntries(frameworks.map(framework=>{
+  const name=`CAYW_EDITOR_VALIDATION_${framework.toUpperCase()}`;
+  const input=process.env[name];
+  if (!input) throw new Error(`Set ${name} to a project matching validate-visual-editor-framework-browser.js, with dependencies already installed.`);
+  return [framework,resolve(input)];
+}));
 const {chromium}=await import(process.env.CAYW_PLAYWRIGHT_MODULE || 'playwright');
-const binary=resolve(process.env.CAYW_EDITOR_BINARY || '.local/issue30-target/debug/cayw-visual-editor');
+const binary=resolve(process.env.CAYW_EDITOR_BINARY || 'target/debug/cayw-visual-editor');
 const output=resolve(process.env.CAYW_EDITOR_VALIDATION_OUT || '.local/issue30-validation/framework-01');
 const token='cayw-issue30-framework-local-validation-20261024';
 const here=dirname(fileURLToPath(import.meta.url));
@@ -125,8 +137,8 @@ async function check(name,result) {
 try {
   browser=await chromium.launch(process.env.CAYW_BROWSER_EXECUTABLE?{executablePath:process.env.CAYW_BROWSER_EXECUTABLE}:{});
   summary.browser_version=browser.version();
-  for(const framework of ['react','vue']) {
-    const input=resolve(process.env[`CAYW_EDITOR_VALIDATION_${framework.toUpperCase()}`] || `.local/issue30-framework-inputs/${framework}-vite`);
+  for(const framework of frameworks) {
+    const input=inputs[framework];
     const project=resolve(output,`${framework}-project`), state=resolve(output,`${framework}-state`);
     await cp(input,project,{recursive:true,errorOnExist:true,force:false,filter:path=>!['dist','build'].includes(relative(input,path).split(sep)[0])});
     const before=await sourceFiles(project);

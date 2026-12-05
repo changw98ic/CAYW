@@ -317,17 +317,15 @@ async fn configured_npm_pi_extension_runs_through_authenticated_ipc_and_host() {
     assert_eq!(final_page.status, cayw_cells::CellStatus::Completed);
     assert!(!final_page.vm_alive);
     assert!(!final_page.has_more);
-    assert!(
-        requests.last().unwrap()["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["role"] == "tool"
-                    && message.to_string().contains("Hello, CAYW!")
-                    && message.to_string().contains("pi_extension_api")
-            })
-    );
+    let [output] = final_page.outputs.as_slice() else {
+        panic!("expected the Pi extension's result in the final tool page: {final_page:?}");
+    };
+    let cayw_cells::CellOutput::Json { value } = &output.output else {
+        panic!("expected a JSON Pi extension result: {output:?}");
+    };
+    assert_eq!(value["request"]["target"], "hello");
+    assert_eq!(value["value"]["text"], "Hello, CAYW!");
+    assert_eq!(value["value"]["pi_extension_api"], true);
     let events = server
         .client
         .request(
@@ -595,13 +593,47 @@ async fn provider_with_script(
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let mut requests = vec![];
-        let (mut socket, _) = listener.accept().await.unwrap();
-        requests.push(read_request(&mut socket).await);
-        response(&mut socket, json!({"tool_calls":[{"index":0,"id":"config-call","type":"function","function":{"name":"execute_code","arguments":json!({"action":"exec","script":script,"yield_time_ms":30000,"max_output_tokens":32768}).to_string()}}]}), "tool_calls", reported).await;
         let mut previous: Option<cayw_cells::CellPage> = None;
+        let mut expected_tool_call = "config-call".to_owned();
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
+            let messages = request["messages"].as_array().unwrap();
+            let system_prompt = messages.first().unwrap();
+            let last = messages.last().unwrap();
+            // Maintenance uses the same endpoint and can arrive between any
+            // two foreground requests. Its plain-text reply is not a cell page.
+            if system_prompt["role"] == "system"
+                && system_prompt["content"].as_str().is_some_and(|text| {
+                    text.starts_with("Summarize this completed conversation segment")
+                        || text.starts_with("Compress this historical session prefix")
+                })
+            {
+                assert_eq!(last["role"], "user");
+                assert!(
+                    request.get("tools").is_none(),
+                    "maintenance request: {request}"
+                );
+                response(
+                    &mut socket,
+                    json!({"content":"Profile fixture context."}),
+                    "stop",
+                    true,
+                )
+                .await;
+                continue;
+            }
+            if requests.is_empty() {
+                assert_eq!(last["role"], "user", "initial profile request: {request}");
+                assert_eq!(last["content"][0]["text"], "run the configured profile");
+                requests.push(request);
+                response(&mut socket, json!({"tool_calls":[{"index":0,"id":expected_tool_call,"type":"function","function":{"name":"execute_code","arguments":json!({"action":"exec","script":script,"yield_time_ms":30000,"max_output_tokens":32768}).to_string()}}]}), "tool_calls", reported).await;
+                continue;
+            }
+            assert_eq!(
+                last["tool_call_id"], expected_tool_call,
+                "profile continuation: {request}"
+            );
             let page = cell_page(&request);
             if let Some(previous) = &previous {
                 assert_eq!(page.cell_id, previous.cell_id);
@@ -623,7 +655,8 @@ async fn provider_with_script(
                 page.required_budget.is_none(),
                 "the fixture output fits its page budget"
             );
-            response(&mut socket, json!({"tool_calls":[{"index":0,"id":format!("config-wait-{}", requests.len()),"type":"function","function":{"name":"execute_code","arguments":json!({"action":"wait","cell_id":page.cell_id,"cursor":page.next_cursor,"yield_time_ms":30000,"max_output_tokens":32768}).to_string()}}]}), "tool_calls", reported).await;
+            expected_tool_call = format!("config-wait-{}", requests.len());
+            response(&mut socket, json!({"tool_calls":[{"index":0,"id":expected_tool_call,"type":"function","function":{"name":"execute_code","arguments":json!({"action":"wait","cell_id":page.cell_id,"cursor":page.next_cursor,"yield_time_ms":30000,"max_output_tokens":32768}).to_string()}}]}), "tool_calls", reported).await;
             previous = Some(page);
         }
         requests
@@ -818,7 +851,7 @@ async fn explicit_headless_paths_never_create_default_user_state() {
     assert_eq!(server.ready["database"].as_str(), database.to_str());
     assert_eq!(server.ready["config_file"].as_str(), config.to_str());
     assert!(server.ready["token_file"].is_null());
-    assert!(server.ready["connection_file"].is_null());
+    assert_eq!(server.ready.get("client_file"), Some(&Value::Null));
     assert!(!home.path().join(".cayw").exists());
     let error = server
         .client
@@ -869,7 +902,7 @@ async fn partial_explicit_paths_use_default_config_and_keep_local_settings() {
     assert_eq!(server.ready["model"], "default-config-model");
     assert_eq!(server.ready["model_configured"], true);
     assert!(server.ready["token_file"].is_null());
-    assert!(server.ready["connection_file"].is_null());
+    assert_eq!(server.ready.get("client_file"), Some(&Value::Null));
     let settings = server
         .client
         .request("settings.models.list", json!({}))

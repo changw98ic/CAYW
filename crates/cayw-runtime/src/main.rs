@@ -16,7 +16,7 @@ use cayw_ai::{
 };
 use cayw_ipc::{RpcError, RpcHandler, ServerConfig, serve};
 use cayw_runtime::{
-    HeadlessConfig, Runtime, ScopedPermission,
+    HeadlessConfig, LocalConfig, Runtime, ScopedPermission,
     fixture::OfflineProvider,
     local_cli::{LocalPaths, headless_model_setup_hint, local_model_setup_hint},
 };
@@ -245,26 +245,15 @@ impl RpcHandler for CliRpcHandler {
         params: Value,
         cancel: CancellationToken,
     ) -> Result<Value, RpcError> {
-        if matches!(
-            method,
-            "settings.workspaces.list"
-                | "settings.workspaces.open"
-                | "client.workspaces.list"
-                | "client.workspaces.open"
-        ) {
+        if matches!(method, "client.workspaces.list" | "client.workspaces.open") {
             let Some(workspaces) = self.workspaces.as_ref() else {
                 return Err(RpcError::new(
                     "settings_unavailable",
                     "workspace routing requires the default local Client",
                 ));
             };
-            let routed = match method {
-                "client.workspaces.list" => "settings.workspaces.list",
-                "client.workspaces.open" => "settings.workspaces.open",
-                _ => method,
-            };
             return workspaces
-                .call(routed, params, cancel)
+                .call(method, params, cancel)
                 .await
                 .map_err(workspace_error);
         }
@@ -285,7 +274,7 @@ impl RpcHandler for CliRpcHandler {
                 };
                 workspaces
                     .call(
-                        "settings.workspaces.open",
+                        "client.workspaces.open",
                         json!({"id":workspace_id}),
                         cancel.clone(),
                     )
@@ -332,7 +321,6 @@ impl RpcHandler for CliRpcHandler {
                 )
             })?;
             if routed.rpc.method.starts_with("client.")
-                || routed.rpc.method.starts_with("settings.workspaces.")
                 || matches!(routed.rpc.method.as_str(), "hello" | "rpc.cancel")
             {
                 return Err(RpcError::new(
@@ -396,7 +384,7 @@ async fn open_main_session(
     let id = workspaces.id_for(&paths.workspace);
     workspaces
         .call(
-            "settings.workspaces.open",
+            "client.workspaces.open",
             json!({"id": id}),
             CancellationToken::new(),
         )
@@ -567,14 +555,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let config_file =
         explicit_config.or_else(|| local.as_ref().map(|paths| paths.config_file.clone()));
     let settings_paths = local.as_ref().cloned();
-    let mut headless = match config_file.as_ref() {
-        Some(path) if !configure_only || path.try_exists()? => HeadlessConfig::load(path)?,
-        _ => HeadlessConfig::default(),
-    };
     if configure_only {
         let mut activation = Value::Null;
         let (configured, model_configured, output_path, path_kind) =
             if let Some(paths) = settings_paths.as_ref() {
+                LocalConfig::load(&paths.config_file)?;
                 let configured = cli_setup::configure_local(paths)?;
                 if configured {
                     activation = cli_settings::reload_running_model(paths).await;
@@ -587,6 +572,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 )
             } else {
                 let path = config_file.as_ref().expect("explicit configuration path");
+                if path.try_exists()? {
+                    HeadlessConfig::load(path)?;
+                }
                 let configured = cli_setup::configure(path)?;
                 let model_configured = if path.try_exists()? {
                     HeadlessConfig::load(path)?.model().is_some()
@@ -607,16 +595,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    let stored_model_configured = match settings_paths.as_ref() {
-        Some(paths) => cli_settings::selected_model(paths)?.is_some(),
-        None => false,
-    };
     let db = explicit_db
         .or_else(|| local.as_ref().map(|paths| paths.database.clone()))
         .expect("explicit or local database");
+    let launch_file = config_file
+        .as_ref()
+        .expect("local or explicit configuration path");
     if initialize_only {
-        let mut config = headless.clone().into_runtime_config()?;
+        let mut config = LocalConfig::load(launch_file)?.into_runtime_config()?;
         let paths = local.as_ref().expect("local initialization paths");
+        let model_configured = cli_settings::selected_model(paths)?.is_some();
         config.recovery = Some(cayw_runtime::recovery_points::RecoveryConfig {
             data_dir: Some(paths.data_dir.clone()),
             ..Default::default()
@@ -637,7 +625,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("首次恢复点未能建立：{error}；工作继续");
         }
         drop(runtime);
-        if headless.model().is_none() && !stored_model_configured {
+        if !model_configured {
             eprintln!("{}", local_model_setup_hint(paths));
         }
         println!(
@@ -645,7 +633,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             json!({
                 "initialized":true,"workspace":workspace,"database":db,
                 "data_dir":paths.data_dir,"config_file":paths.config_file,
-                "token_file":paths.token_file,"model_configured":stored_model_configured || headless.model().is_some()
+                "token_file":paths.token_file,"model_configured":model_configured
             })
         );
         return Ok(());
@@ -659,20 +647,36 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if token.len() < 16 {
         return Err("IPC token must contain at least 16 bytes".into());
     }
-    if pi_compat {
-        headless.enable_pi_compat();
-    }
-    let main_session_override = headless.main_session_dir().map(PathBuf::from);
-    let selected = match settings_paths.as_ref() {
-        Some(paths) => {
+    let (selected, main_session_override, mcp_servers_file, pi_compat_cfg, config) =
+        if let Some(paths) = settings_paths.as_ref() {
+            let mut launch = LocalConfig::load(launch_file)?;
+            if pi_compat {
+                launch.enable_pi_compat();
+            }
             let choice = cli_settings::model_choice(paths)?;
             if let Some(message) = choice.fallback {
                 eprintln!("{message}");
             }
-            choice.model
-        }
-        None => headless.model().cloned(),
-    };
+            (
+                choice.model,
+                launch.main_session_dir().map(PathBuf::from),
+                launch.mcp_servers_file().map(PathBuf::from),
+                launch.pi_compat().cloned(),
+                launch.into_runtime_config(),
+            )
+        } else {
+            let mut launch = HeadlessConfig::load(launch_file)?;
+            if pi_compat {
+                launch.enable_pi_compat();
+            }
+            (
+                launch.model().cloned(),
+                None,
+                launch.mcp_servers_file().map(PathBuf::from),
+                launch.pi_compat().cloned(),
+                launch.into_runtime_config(),
+            )
+        };
     if offline && selected.is_some() {
         return Err(
             "model configuration conflicts with --offline; omit model for a fixture run".into(),
@@ -680,6 +684,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let model_configured = selected.is_some();
     let model_available = offline || model_configured;
+    // A mixed serve still supervises the local workspace's plugins even
+    // when its database and IPC token are explicit. Share the Client lock
+    // without publishing discovery for that endpoint. Fully explicit
+    // Headless has no local paths, hence no local supervisor or lock.
+    let mut local_server = local
+        .as_ref()
+        .filter(|_| default_database || cfg!(feature = "plugins"))
+        .map(LocalPaths::acquire_server)
+        .transpose()?;
     #[cfg(feature = "plugins")]
     let client_plugins = settings_paths
         .as_ref()
@@ -695,9 +708,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         offline,
         available: model_available,
     });
-    let mcp_servers_file = headless.mcp_servers_file().map(PathBuf::from);
-    let pi_compat_cfg = headless.pi_compat().cloned();
-    let mut config = headless.into_runtime_config()?;
+    let mut config = config?;
     if let Some(paths) = local.as_ref() {
         // The local Client enables CodeMode model decisions. Explicit
         // Headless/SDK callers retain their configured approval mode.
@@ -846,24 +857,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let provider_name = model.provider.clone();
     let model_name = model.id.clone();
-    let mut local_server = if default_database {
-        match local
-            .as_ref()
-            .expect("local discovery paths")
-            .acquire_server()
-        {
-            Ok(server) => Some(server),
-            Err(error) => {
-                return cli_workspaces::cleanup_failed_setup(
-                    workspace_resources,
-                    error.to_string(),
-                )
-                .await;
-            }
-        }
-    } else {
-        None
-    };
     let runtime = match Runtime::open(&db, &workspace, provider, model, config) {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
@@ -880,16 +873,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     configuration["disabled_services"] = json!(disabled_services);
     if let Err(error) = runtime.create_recovery_point() {
         eprintln!("首次恢复点未能建立：{error}；工作继续");
-    }
-    #[cfg(feature = "plugins")]
-    if let Some(settings) = settings.as_ref()
-        && let Err(error) = settings.plugins.restore(&settings.paths, &runtime).await
-    {
-        // Plugin restore only degrades the plugin subsystem. The Client keeps
-        // starting, and doctor plus the settings RPC report the same reason.
-        eprintln!(
-            "cayw: plugin restore failed; the Client continues without plugin supervision: {error}"
-        );
     }
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
@@ -921,6 +904,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         signals.recv().await;
         signal.cancel();
     });
+    // All fallible listener and signal setup is done. From here startup
+    // errors use workspace shutdown before the Client releases its lock.
+    #[cfg(feature = "plugins")]
+    if let Some(settings) = settings.as_ref()
+        && let Err(error) = settings.plugins.restore(&settings.paths, &runtime).await
+    {
+        // A restore failure only degrades the plugin subsystem.
+        eprintln!(
+            "cayw: plugin restore failed; the Client continues without plugin supervision: {error}"
+        );
+    }
     let setup_hint = match local.as_ref() {
         Some(paths) => local_model_setup_hint(paths),
         None => headless_model_setup_hint(config_file.as_deref()),

@@ -20,7 +20,6 @@ use tokio::{net::TcpListener, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 const IPC_TOKEN: &str = "0123456789abcdef0123456789abcdef";
-const WEB_TOKEN: &str = "fedcba9876543210fedcba9876543210";
 
 struct MockRpcHandler;
 
@@ -68,7 +67,6 @@ fn spawn_gateway_process(
     cmd.current_dir(temp_dir)
         .env("CAYW_IPC_ADDR", ipc_addr.to_string())
         .env("CAYW_IPC_TOKEN", IPC_TOKEN)
-        .env("CAYW_WEB_TOKEN", WEB_TOKEN)
         .env("CAYW_WEB_ADDR", "127.0.0.1:0")
         .env_remove("CAYW_OWNERSHIP_PATH")
         .stdout(Stdio::piped())
@@ -176,7 +174,6 @@ async fn gateway_http_to_ipc_default_ownership_lifecycle() {
     // 4. Call /api/rpc session.create
     let create_resp = client
         .post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({
             "method": "session.create",
             "params": {
@@ -197,7 +194,6 @@ async fn gateway_http_to_ipc_default_ownership_lifecycle() {
     // 5. Call /api/rpc task.enqueue for the created session
     let enqueue_resp = client
         .post(format!("http://{web_addr}/api/rpc"))
-        .bearer_auth(WEB_TOKEN)
         .json(&json!({
             "method": "task.enqueue",
             "params": {

@@ -108,6 +108,12 @@ exec "$REAL_MV" "$@"
         self.assertNotIn('cayw configure', result.stdout)
         self.assertIn('api_key', result.stdout)
         self.assertIn('models.json', result.stdout)
+        self.assertIn('cayw start --ui tui', result.stdout)
+        self.assertIn('cayw start --ui web', result.stdout)
+        self.assertIn('启动不会弹出配置向导', result.stdout)
+        self.assertIn('无模型也能启动并创建/查询会话', result.stdout)
+        self.assertNotIn('只保存凭据的环境变量名', result.stdout)
+        self.assertNotIn('统一启动当前工作区及网页界面', result.stdout)
 
     def test_upgrade_requires_force_and_replaces_complete_set(self):
         before = self.old()

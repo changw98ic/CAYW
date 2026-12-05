@@ -133,13 +133,10 @@ struct Name {
 struct Put {
     name: String,
     model: Value,
-    #[serde(default)]
-    credential: Option<CredentialUpdate>,
-    #[serde(default)]
-    clear_api_key: bool,
+    credential: CredentialUpdate,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CredentialUpdate {
     Keep,
@@ -149,50 +146,24 @@ enum CredentialUpdate {
 
 impl Put {
     fn resolve_model(&self, previous: Option<&ProviderConfig>) -> Result<ProviderConfig> {
-        // Keep old callers compatible: a supplied key replaces, explicit null
-        // removes, and an omitted key preserves an existing profile. Omission
-        // still means no authentication when creating a new profile.
-        let credential = if self.clear_api_key {
-            if self.model.get("api_key").is_some_and(|key| !key.is_null()) {
-                return Err("cannot set and clear api_key in the same update".into());
-            }
-            if matches!(
-                self.credential,
-                Some(CredentialUpdate::Keep | CredentialUpdate::Replace)
-            ) {
-                return Err("clear_api_key contradicts the credential action".into());
-            }
-            CredentialUpdate::Remove
-        } else {
-            self.credential
-                .unwrap_or_else(|| match self.model.get("api_key") {
-                    Some(Value::Null) => CredentialUpdate::Remove,
-                    Some(_) => CredentialUpdate::Replace,
-                    None => CredentialUpdate::Keep,
-                })
-        };
         let mut model = self.model.clone();
-        match credential {
+        match self.credential {
             CredentialUpdate::Keep => {
                 if model.get("api_key").is_some() {
                     return Err("keep credential must not include api_key".into());
                 }
-                if let Some(previous) = previous {
-                    if previous.has_api_key() {
-                        let public = previous.public_view();
-                        // Compare the full endpoint and adapter, including path
-                        // and scheme. Never reuse a stored secret at a changed
-                        // destination, even when the caller explicitly says keep.
-                        if ["service", "api", "base_url", "api_version"]
-                            .iter()
-                            .any(|field| model.get(*field) != public.get(*field))
-                        {
-                            return Err("endpoint or adapter changed; explicitly replace or remove the credential".into());
-                        }
-                        model["api_key"] = serde_json::to_value(previous)?["api_key"].clone();
+                let previous =
+                    previous.ok_or("cannot keep a credential for a missing model profile")?;
+                if previous.has_api_key() {
+                    let public = previous.public_view();
+                    // Never reuse a saved key if the full endpoint or adapter changed.
+                    if ["service", "api", "base_url", "api_version"]
+                        .iter()
+                        .any(|field| model.get(*field) != public.get(*field))
+                    {
+                        return Err("endpoint or adapter changed; explicitly replace or remove the credential".into());
                     }
-                } else if self.credential.is_some() {
-                    return Err("cannot keep a credential for a missing model profile".into());
+                    model["api_key"] = serde_json::to_value(previous)?["api_key"].clone();
                 }
             }
             CredentialUpdate::Replace => {
@@ -702,32 +673,46 @@ pub async fn run(mut args: impl Iterator<Item = String>, plugin: bool) -> Result
     let action = args.next().ok_or("expected list / add / use / remove (plugins: list / install / update / enable / disable / remove / clear)")?;
     if action == "--help" {
         println!(
-            "cayw models list|add NAME --file MODEL.json|use NAME|remove NAME [--workspace DIR]\nFor an existing model profile, omitting api_key preserves its credential; api_key:null explicitly removes it. Changing the endpoint or adapter requires a supplied key or explicit null. New profiles without api_key use no authentication.\ncayw plugins list|install --file LOCAL.json|update NAME --file LOCAL.json|enable NAME --approve-process|disable NAME|remove NAME|clear NAME [--workspace DIR]\nLocal External workspace architecture descriptors only; no downloads. Install/update do not execute code. Enable requires explicit process approval. Clear discards a cleanup block only after the recorded process is confirmed stopped; it leaves the enabled flag unchanged."
+            "cayw models list|add NAME --file MODEL.json --credential keep|replace|remove|use NAME|remove NAME [--workspace DIR]\nUse keep to retain a saved key without including api_key. Use replace with api_key in the file, or remove for no authentication. If an existing key is saved and the endpoint or adapter changes, use replace or remove.\ncayw plugins list|install --file LOCAL.json|update NAME --file LOCAL.json|enable NAME --approve-process|disable NAME|remove NAME|clear NAME [--workspace DIR]\nLocal External workspace architecture descriptors only; no downloads. Install/update do not execute code. Enable requires explicit process approval. Clear discards a cleanup block only after the recorded process is confirmed stopped; it leaves the enabled flag unchanged."
         );
         return Ok(());
+    }
+    let add_model = !plugin && action == "add";
+    if !plugin && action == "put" {
+        return Err(
+            "use `cayw models add NAME --file MODEL.json --credential keep|replace|remove`".into(),
+        );
     }
     let mut workspace = std::env::current_dir()?;
     let mut id = None;
     let mut file = None;
+    let mut credential = None;
     let mut approve = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--workspace" => workspace = PathBuf::from(args.next().ok_or("missing workspace")?),
             "--file" => file = Some(PathBuf::from(args.next().ok_or("missing file")?)),
+            "--credential" if add_model && credential.is_none() => {
+                let action = args
+                    .next()
+                    .ok_or("--credential requires keep, replace or remove")?;
+                credential = Some(
+                    parse::<CredentialUpdate>(json!(action))
+                        .map_err(|_| "--credential requires keep, replace or remove")?,
+                );
+            }
             "--approve-process" if plugin => approve = true,
             _ if !arg.starts_with('-') && id.is_none() => id = Some(arg),
             _ => return Err(format!("unexpected argument {arg}").into()),
         }
     }
-    let paths = LocalPaths::from_environment(workspace)?;
-    let (address, token) = paths.connect()?;
-    let client = Client::connect(address, token).await?;
-    let method_action = if action == "add" && !plugin {
-        "put"
-    } else {
-        &action
-    };
+    let method_action = if add_model { "put" } else { &action };
     let mut params = serde_json::Map::new();
+    if add_model {
+        let credential =
+            credential.ok_or("models add requires --credential keep, replace or remove")?;
+        params.insert("credential".into(), json!(credential));
+    }
     if let Some(id) = id {
         params.insert("name".into(), json!(id));
     }
@@ -748,153 +733,13 @@ pub async fn run(mut args: impl Iterator<Item = String>, plugin: bool) -> Result
         "settings.{}.{method_action}",
         if plugin { "plugins" } else { "models" }
     );
+    let paths = LocalPaths::from_environment(workspace)?;
+    let (address, token) = paths.connect()?;
+    let client = Client::connect(address, token).await?;
     let response = request_for_workspace(&client, &paths, &method, Value::Object(params)).await;
     client.close().await;
     println!("{}", serde_json::to_string_pretty(&response?)?);
     Ok(())
-}
-
-#[cfg(test)]
-mod model_tests {
-    use super::*;
-
-    fn profile(base_url: &str, api_key: Option<&str>) -> ProviderConfig {
-        let mut value = json!({
-            "service":"openai",
-            "api":"chat_completions",
-            "id":"example-model",
-            "base_url":base_url,
-            "api_version":"v1",
-            "max_output_tokens":4096
-        });
-        if let Some(api_key) = api_key {
-            value["api_key"] = json!(api_key);
-        }
-        serde_json::from_value(value).unwrap()
-    }
-
-    fn update(model: ProviderConfig, clear_api_key: bool) -> Put {
-        let has_api_key = model.has_api_key();
-        let mut model = serde_json::to_value(model).unwrap();
-        if !has_api_key {
-            model.as_object_mut().unwrap().remove("api_key");
-        }
-        Put {
-            name: "local".into(),
-            model,
-            credential: None,
-            clear_api_key,
-        }
-    }
-
-    #[test]
-    fn model_put_preserves_or_clears_a_saved_key_only_when_explicit() {
-        let mut models = Models::default();
-        models.models.insert(
-            "local".into(),
-            profile("https://api.example/v1", Some("saved-secret")),
-        );
-
-        put_model_profile(
-            &mut models,
-            update(profile("https://api.example/v1", None), false),
-        )
-        .unwrap();
-        assert!(models.models["local"].has_api_key());
-        let public = public_models(&models, None, None);
-        assert_eq!(public["models"]["local"]["authentication"], "plain_file");
-        assert!(!public.to_string().contains("saved-secret"));
-
-        put_model_profile(
-            &mut models,
-            update(profile("https://api.example/v1", None), true),
-        )
-        .unwrap();
-        assert!(!models.models["local"].has_api_key());
-        assert_eq!(
-            public_models(&models, None, None)["models"]["local"]["authentication"],
-            "none"
-        );
-    }
-
-    #[test]
-    fn model_put_rejects_contradictory_clear_and_credential_destination_changes() {
-        let mut models = Models::default();
-        models.models.insert(
-            "local".into(),
-            profile("https://api.example/v1", Some("saved-secret")),
-        );
-
-        let error = put_model_profile(
-            &mut models,
-            update(
-                profile("https://api.example/v1", Some("replacement-secret")),
-                true,
-            ),
-        )
-        .err()
-        .expect("setting and clearing a key must be rejected");
-        assert!(error.to_string().contains("set and clear"));
-        assert_eq!(
-            serde_json::to_value(&models.models["local"]).unwrap()["api_key"],
-            "saved-secret"
-        );
-
-        let error = put_model_profile(
-            &mut models,
-            update(profile("https://other.example/v1", None), false),
-        )
-        .err()
-        .expect("moving a saved key without a replacement must be rejected");
-        assert!(error.to_string().contains("endpoint or adapter changed"));
-        assert_eq!(
-            serde_json::to_value(&models.models["local"]).unwrap()["api_key"],
-            "saved-secret"
-        );
-    }
-
-    #[test]
-    fn clear_api_key_alias_is_compatible_but_rejects_conflicting_actions() {
-        let previous = profile("https://api.example/v1", Some("saved-secret"));
-        for action in [None, Some("remove")] {
-            let mut params = json!({
-                "name":"local",
-                "model":previous.public_view(),
-                "clear_api_key":true
-            });
-            params["model"]
-                .as_object_mut()
-                .unwrap()
-                .remove("authentication");
-            if let Some(action) = action {
-                params["credential"] = json!(action);
-            }
-            let put: Put = parse(params).unwrap();
-            assert!(!put.resolve_model(Some(&previous)).unwrap().has_api_key());
-        }
-        for action in ["keep", "replace"] {
-            let mut put = update(profile("https://api.example/v1", None), true);
-            put.credential = Some(parse(json!(action)).unwrap());
-            assert!(put.resolve_model(Some(&previous)).is_err());
-        }
-    }
-
-    #[test]
-    fn model_put_clear_flag_defaults_to_false() {
-        let put: Put = parse(json!({
-            "name":"local",
-            "model":{
-                "service":"openai",
-                "api":"chat_completions",
-                "id":"example-model",
-                "base_url":"https://api.example/v1",
-                "api_version":"v1",
-                "max_output_tokens":4096
-            }
-        }))
-        .unwrap();
-        assert!(!put.clear_api_key);
-    }
 }
 
 #[cfg(all(test, feature = "plugins"))]
@@ -942,32 +787,29 @@ mod model_credential_tests {
         parse(value).unwrap()
     }
 
-    fn put(model: Value, credential: Option<CredentialUpdate>) -> Put {
+    fn put(model: Value, credential: CredentialUpdate) -> Put {
         Put {
             name: "daily".into(),
             model,
             credential,
-            clear_api_key: false,
         }
     }
 
     #[test]
-    fn unrelated_edit_preserves_key_for_explicit_and_legacy_callers() {
-        for credential in [None, Some(CredentialUpdate::Keep)] {
-            let mut changed = model();
-            changed["max_output_tokens"] = json!(2048);
-            changed["id"] = json!("synthetic-model-2");
-            let resolved = put(changed, credential)
-                .resolve_model(Some(&stored()))
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(&resolved).unwrap()["api_key"],
-                "SYNTHETIC_NOT_A_REAL_KEY"
-            );
-            assert_eq!(resolved.public_view()["max_output_tokens"], 2048);
-            assert_eq!(resolved.public_view()["authentication"], "plain_file");
-            assert!(resolved.public_view().get("api_key").is_none());
-        }
+    fn unrelated_edit_preserves_key_and_public_view_redacts_it() {
+        let mut changed = model();
+        changed["max_output_tokens"] = json!(2048);
+        changed["id"] = json!("synthetic-model-2");
+        let resolved = put(changed, CredentialUpdate::Keep)
+            .resolve_model(Some(&stored()))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&resolved).unwrap()["api_key"],
+            "SYNTHETIC_NOT_A_REAL_KEY"
+        );
+        assert_eq!(resolved.public_view()["max_output_tokens"], 2048);
+        assert_eq!(resolved.public_view()["authentication"], "plain_file");
+        assert!(resolved.public_view().get("api_key").is_none());
     }
 
     #[test]
@@ -981,44 +823,32 @@ mod model_credential_tests {
             ("api", "responses"),
             ("api_version", "v2"),
         ] {
-            for credential in [None, Some(CredentialUpdate::Keep)] {
-                let mut changed = model();
-                changed[field] = json!(value);
-                let result = put(changed, credential).resolve_model(Some(&stored()));
-                let error = result.err().unwrap().to_string();
-                assert!(error.contains("explicitly replace or remove"));
-                assert!(!error.contains("SYNTHETIC_NOT_A_REAL_KEY"));
-            }
+            let mut changed = model();
+            changed[field] = json!(value);
+            let result = put(changed, CredentialUpdate::Keep).resolve_model(Some(&stored()));
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("explicitly replace or remove"));
+            assert!(!error.contains("SYNTHETIC_NOT_A_REAL_KEY"));
         }
     }
 
     #[test]
     fn explicit_replacement_and_removal_allow_changed_endpoint() {
-        for credential in [None, Some(CredentialUpdate::Replace)] {
-            let mut changed = model();
-            changed["base_url"] = json!("https://other.invalid/v1");
-            changed["api_key"] = json!("SYNTHETIC_REPLACEMENT");
-            let resolved = put(changed, credential)
-                .resolve_model(Some(&stored()))
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(resolved).unwrap()["api_key"],
-                "SYNTHETIC_REPLACEMENT"
-            );
-        }
-        for credential in [None, Some(CredentialUpdate::Remove)] {
-            let mut changed = model();
-            changed["base_url"] = json!("https://other.invalid/v1");
-            changed["api_key"] = Value::Null;
-            assert!(
-                !put(changed, credential)
-                    .resolve_model(Some(&stored()))
-                    .unwrap()
-                    .has_api_key()
-            );
-        }
+        let mut changed = model();
+        changed["base_url"] = json!("https://other.invalid/v1");
+        changed["api_key"] = json!("SYNTHETIC_REPLACEMENT");
+        let resolved = put(changed, CredentialUpdate::Replace)
+            .resolve_model(Some(&stored()))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(resolved).unwrap()["api_key"],
+            "SYNTHETIC_REPLACEMENT"
+        );
+
+        let mut changed = model();
+        changed["base_url"] = json!("https://other.invalid/v1");
         assert!(
-            !put(model(), Some(CredentialUpdate::Remove))
+            !put(changed, CredentialUpdate::Remove)
                 .resolve_model(Some(&stored()))
                 .unwrap()
                 .has_api_key()
@@ -1027,38 +857,43 @@ mod model_credential_tests {
 
     #[test]
     fn new_profiles_and_no_auth_edits_remain_supported() {
-        for credential in [None, Some(CredentialUpdate::Remove)] {
-            assert!(
-                !put(model(), credential)
-                    .resolve_model(None)
-                    .unwrap()
-                    .has_api_key()
-            );
-        }
+        let unauthenticated = put(model(), CredentialUpdate::Remove)
+            .resolve_model(None)
+            .unwrap();
+        assert!(!unauthenticated.has_api_key());
         assert!(
-            put(model(), Some(CredentialUpdate::Keep))
+            put(model(), CredentialUpdate::Keep)
                 .resolve_model(None)
                 .is_err()
         );
-        let unauthenticated: ProviderConfig = parse(model()).unwrap();
         let mut changed = model();
         changed["base_url"] = json!("https://other.invalid/v1");
         assert!(
-            !put(changed, Some(CredentialUpdate::Keep))
+            !put(changed, CredentialUpdate::Keep)
                 .resolve_model(Some(&unauthenticated))
                 .unwrap()
                 .has_api_key()
         );
         let mut authenticated = model();
         authenticated["api_key"] = json!("SYNTHETIC_NEW_KEY");
-        for credential in [None, Some(CredentialUpdate::Replace)] {
-            assert!(
-                put(authenticated.clone(), credential)
-                    .resolve_model(None)
-                    .unwrap()
-                    .has_api_key()
-            );
+        assert!(
+            put(authenticated, CredentialUpdate::Replace)
+                .resolve_model(None)
+                .unwrap()
+                .has_api_key()
+        );
+    }
+
+    #[test]
+    fn rpc_rejects_implicit_credential_updates_and_clear_alias() {
+        for api_key in [None, Some(Value::Null), Some(json!("SYNTHETIC_KEY"))] {
+            let mut config = model();
+            if let Some(api_key) = api_key {
+                config["api_key"] = api_key;
+            }
+            assert!(parse::<Put>(json!({"name":"daily", "model":config})).is_err());
         }
+        assert!(parse::<Put>(json!({"name":"daily", "model":model(), "credential":"remove", "clear_api_key":true})).is_err());
     }
 
     #[test]
@@ -1067,7 +902,7 @@ mod model_credential_tests {
             let mut value = model();
             value["api_key"] = json!("SYNTHETIC_NOT_A_REAL_KEY");
             assert!(
-                put(value, Some(credential))
+                put(value, credential)
                     .resolve_model(Some(&stored()))
                     .is_err()
             );
@@ -1082,23 +917,31 @@ mod model_credential_tests {
             let mut changed = model();
             changed["api_key"] = value;
             assert!(
-                put(changed, Some(CredentialUpdate::Replace))
+                put(changed, CredentialUpdate::Replace)
                     .resolve_model(Some(&stored()))
                     .is_err()
             );
         }
         assert!(
-            put(model(), Some(CredentialUpdate::Replace))
+            put(model(), CredentialUpdate::Replace)
                 .resolve_model(None)
                 .is_err()
         );
         let mut unknown_field = model();
         unknown_field["unknown"] = json!(true);
-        assert!(put(unknown_field, None).resolve_model(None).is_err());
+        assert!(
+            put(unknown_field, CredentialUpdate::Remove)
+                .resolve_model(None)
+                .is_err()
+        );
         assert!(
             parse::<Put>(json!({"name":"daily","model":model(),"credential":"invalid"})).is_err()
         );
-        assert!(put(json!([]), None).resolve_model(None).is_err());
+        assert!(
+            put(json!([]), CredentialUpdate::Remove)
+                .resolve_model(None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1109,7 +952,7 @@ mod model_credential_tests {
         with_window["tokenizer"] = json!("cl100k_base");
         let existing: ProviderConfig = parse(with_window).unwrap();
 
-        let preserved = put(model(), Some(CredentialUpdate::Keep))
+        let preserved = put(model(), CredentialUpdate::Keep)
             .resolve_model(Some(&existing))
             .unwrap();
         let view = preserved.public_view();
@@ -1119,7 +962,7 @@ mod model_credential_tests {
         let mut cleared = model();
         cleared["context_window"] = Value::Null;
         cleared["tokenizer"] = Value::Null;
-        let cleared = put(cleared, Some(CredentialUpdate::Keep))
+        let cleared = put(cleared, CredentialUpdate::Keep)
             .resolve_model(Some(&existing))
             .unwrap();
         let view = cleared.public_view();

@@ -1,4 +1,6 @@
-// Opt-in real-Magpie generation acceptance for the React/Vue visual-editor work.
+// Historical Issue 30 opt-in generation scenario, not a Visual Editor product
+// path. The standalone Runtime generates fixture projects, then the ordinary
+// framework lifecycle driver verifies copies of those projects.
 //
 // Default behaviour is a safe public preflight: it prepares the two host-authored
 // scaffolds, builds them, probes GET /hello and GET /v1/models without credentials,
@@ -67,11 +69,11 @@ function option(name, fallback = undefined) {
 }
 const flag = name => process.argv.includes(name);
 function usage() {
-  console.log(`Usage: node scripts/validate-visual-editor-magpie.mjs --out NEW_DIRECTORY [options]
-  --runtime PATH            cayw binary (default .local/issue30-target/debug/cayw)
+  console.log(`Usage: node scripts/validate-visual-editor-magpie.mjs --out NEW_DIRECTORY --runtime PATH --scaffold-root DIR [options]
+  --runtime PATH            cayw binary used by this run
   --editor PATH             cayw-visual-editor binary; required for the full lifecycle acceptance
-  --scaffold-root DIR       host fixture root (default .local/issue30-framework-inputs)
-  --local-acceptance DIR    green framework summary directory (default .local/issue30-validation/framework-01)
+  --scaffold-root DIR       root containing the react-vite and vue-vite scaffolds
+  --local-acceptance DIR    green framework summary directory; required for generation
   --ledger-helper PATH      compiled framework_magpie example
   --public-only             probes and scaffold builds only; never generate
   --no-browser              skip browser preflight and generated-page checks (not an acceptance pass)
@@ -171,11 +173,15 @@ async function checkBrowserTooling() {
   }
 }
 
-const out = resolve(option('--out') || `.local/issue30-validation/magpie-${new Date().toISOString().replace(/[-:.TZ]/g, '')}`);
-const runtime = resolve(option('--runtime', '.local/issue30-target/debug/cayw'));
-const editor = option('--editor') ? resolve(option('--editor')) : null;
-const scaffoldRoot = resolve(option('--scaffold-root', '.local/issue30-framework-inputs'));
-const localAcceptanceDir = resolve(option('--local-acceptance', '.local/issue30-validation/framework-01'));
+const pathOption = name => {
+  const value = option(name);
+  return value === undefined ? null : resolve(value);
+};
+const out = pathOption('--out');
+const runtime = pathOption('--runtime');
+const editor = pathOption('--editor');
+const scaffoldRoot = pathOption('--scaffold-root');
+const localAcceptanceDir = pathOption('--local-acceptance');
 const ledgerHelper = option('--ledger-helper') ? resolve(option('--ledger-helper')) : null;
 const publicOnly = flag('--public-only');
 const noBrowser = flag('--no-browser');
@@ -194,6 +200,7 @@ async function recordBytes(name, bytes) {
 
 function parseArgs() {
   if (flag('--help')) { usage(); process.exit(0); }
+  assert(out && runtime && scaffoldRoot, '--out, --runtime and --scaffold-root are required; see --help');
   assert(REACT_BUDGET + VUE_BUDGET + RESERVE_BUDGET === TOTAL_BUDGET, 'budget split must equal 100M');
   const base = new URL(process.env.MAGPIE_BASE_URL || DEFAULT_BASE);
   assert(['http:', 'https:'].includes(base.protocol), 'Magpie base URL must be HTTP(S)');
@@ -227,6 +234,9 @@ async function publicProbe(url, name) {
 }
 
 async function checkLocalAcceptance() {
+  if (localAcceptanceDir === null) {
+    return {directory: null, passed: false, reasons: ['--local-acceptance is required for generation']};
+  }
   const summaryPath = resolve(localAcceptanceDir, 'summary.json');
   const result = {directory: localAcceptanceDir, summary: summaryPath, passed: false, reasons: []};
   try {
@@ -496,14 +506,16 @@ function createServerRequest(upstream, path, method, headers, body) {
     path, method, headers,
   });
 }
-async function prepareRuntimeConfig(framework, allocation, project, state, relayUrl) {
+async function prepareRuntimeConfig(allocation, state, relayUrl) {
   await mkdir(state, {recursive: true});
   const path = resolve(state, 'config.json');
   const config = {
     model: {
       service: 'magpie', api: 'chat_completions', id: MODEL,
       base_url: relayUrl, api_version: 'v1',
-      max_output_tokens: 8192, api_key_env: 'MAGPIE_API_KEY',
+      // The SDK connects to the loopback relay without credentials; only the
+      // relay adds the upstream key. Keep it out of Runtime config and env.
+      max_output_tokens: 8192,
     },
     budgets: {
       max_total_tokens: allocation, max_turns: 12, max_run_time_ms: 300000,
@@ -532,6 +544,8 @@ async function waitForServer(child, name, logs) {
   throw new Error(`${name} did not become ready; ${logs.stderr}`);
 }
 
+const IPC_VERSION = 2;
+
 class IpcClient {
   constructor(socket) {
     this.socket = socket;
@@ -549,9 +563,14 @@ class IpcClient {
     const socket = connect({host, port: Number(port)});
     await once(socket, 'connect');
     const client = new IpcClient(socket);
-    const hello = await client.request('hello', {token}, 10000, 'h');
-    if (hello.version !== 1) throw new Error(`unsupported IPC version ${hello.version}`);
-    return client;
+    try {
+      const hello = await client.request('hello', {token}, 10000, 'h');
+      if (hello.version !== IPC_VERSION) throw new Error(`unsupported IPC version ${hello.version}`);
+      return client;
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
   }
   fail(code, message, unknown) {
     if (this.closed) return;
@@ -575,18 +594,41 @@ class IpcClient {
       const line = this.buffer.slice(0, newline);
       this.buffer = this.buffer.slice(newline + 1);
       if (!line) continue;
-      let frame;
-      try { frame = JSON.parse(line); }
-      catch { this.fail('protocol_error', 'invalid IPC JSON', true); this.socket.destroy(); return; }
-      const entry = this.pending.get(frame.id);
-      if (!entry) continue;
-      this.pending.delete(frame.id);
-      clearTimeout(entry.timer);
-      if (frame.error) {
-        const unknown = /outcome_unknown/.test(frame.error.code || '');
-        entry.reject(Object.assign(new Error(frame.error.message), {code: frame.error.code, outcome_unknown: unknown}));
-      } else entry.resolve(frame.result);
+      try { this.receive(JSON.parse(line)); }
+      catch (error) { this.fail('protocol_error', error.message, true); this.socket.destroy(); return; }
     }
+  }
+  receive(frame) {
+    assert(frame.version === IPC_VERSION, `unexpected IPC response version ${frame.version}`);
+    const entry = this.pending.get(frame.id);
+    if (!entry) return; // A request may already have timed out locally.
+    const hasChunk = Object.hasOwn(frame, 'chunk');
+    if (hasChunk) {
+      const {offset, data, done} = frame.chunk;
+      assert(!Object.hasOwn(frame, 'error') && !Object.hasOwn(frame, 'result') &&
+        offset === entry.bytes && Array.isArray(data) && (data.length > 0 || done === true) &&
+        data.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255) && typeof done === 'boolean',
+        'invalid IPC response chunk');
+      entry.chunks.push(Buffer.from(data));
+      entry.bytes += data.length;
+      if (!done) return;
+      // Offsets are bytes, not JS string positions. Decode UTF-8 only after
+      // reassembling all chunks, including any split multibyte character.
+      const terminal = JSON.parse(Buffer.concat(entry.chunks, entry.bytes).toString('utf8'));
+      assert(terminal.id === frame.id && terminal.version === IPC_VERSION, 'mismatched IPC terminal response');
+      frame = terminal;
+    } else {
+      assert(entry.bytes === 0, 'IPC terminal response interrupted a chunk stream');
+    }
+    const hasError = Object.hasOwn(frame, 'error');
+    assert(!Object.hasOwn(frame, 'chunk') && hasError !== Object.hasOwn(frame, 'result'), 'invalid IPC terminal response');
+    if (hasError) assert(typeof frame.error?.code === 'string' && typeof frame.error.message === 'string', 'invalid IPC error');
+    this.pending.delete(frame.id);
+    clearTimeout(entry.timer);
+    if (hasError) {
+      const unknown = frame.error.code === 'outcome_unknown' || frame.error.code.endsWith('_outcome_unknown');
+      entry.reject(Object.assign(new Error(frame.error.message), {code: frame.error.code, outcome_unknown: unknown}));
+    } else entry.resolve(frame.result);
   }
   request(method, params, timeoutMs = 30000, fixedId = null) {
     if (this.closed) return Promise.reject(Object.assign(new Error('IPC connection is closed'), {code: 'connection_closed', outcome_unknown: false}));
@@ -596,8 +638,8 @@ class IpcClient {
         this.pending.delete(id);
         reject(Object.assign(new Error(`${method} timed out; reconcile runtime state`), {code: 'request_timeout', outcome_unknown: true}));
       }, timeoutMs);
-      this.pending.set(id, {resolve, reject, timer});
-      this.socket.write(`${JSON.stringify({version: 1, id, method, params})}\n`, error => {
+      this.pending.set(id, {resolve, reject, timer, chunks: [], bytes: 0});
+      this.socket.write(`${JSON.stringify({version: IPC_VERSION, id, method, params})}\n`, error => {
         if (error) {
           this.pending.delete(id);
           clearTimeout(timer);
@@ -606,7 +648,10 @@ class IpcClient {
       });
     });
   }
-  close() { this.closed = true; this.socket.end(); }
+  close() {
+    this.fail('connection_closed', 'IPC client closed', true);
+    this.socket.end();
+  }
 }
 
 async function decideApprovals(ipc, session, framework, baseline, state) {
@@ -693,13 +738,13 @@ async function runFramework(framework, allocation, base) {
   const source = {};
   for (const path of ALLOWED[framework]) source[path] = await readFile(resolve(project, path), 'utf8');
   const relay = await startRelay(base, key, resolve(stateDir, 'relay'));
-  const config = await prepareRuntimeConfig(framework, allocation, project, stateDir, relay.url);
+  const config = await prepareRuntimeConfig(allocation, stateDir, relay.url);
   const token = randomBytes(32).toString('hex');
   const db = resolve(stateDir, 'sessions.db');
   const logs = {stdout: '', stderr: ''};
   const child = spawn(runtime, ['serve', '--db', db, '--workspace', project, '--listen', '127.0.0.1:0',
     '--token-env', 'CAYW_MAGPIE_IPC_TOKEN', '--config', config.path], {
-    cwd: project, env: minimalEnv({MAGPIE_API_KEY: key, CAYW_MAGPIE_IPC_TOKEN: token}),
+    cwd: project, env: minimalEnv({CAYW_MAGPIE_IPC_TOKEN: token}),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const runtimeRun = {argv: child.spawnargs, pid: child.pid, started_utc: new Date().toISOString()};

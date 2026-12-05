@@ -141,27 +141,25 @@ async fn edits_preserve_persisted_and_live_auth_for_selected_and_other_profiles(
         let public = request(
             &client,
             "settings.models.put",
-            json!({"name":name,"model":config}),
+            json!({"name":name,"model":config,"credential":"replace"}),
         )
         .await;
         assert!(!public.to_string().contains(key));
     }
     request(&client, "settings.models.use", json!({"name":"daily"})).await;
     for (name, key) in [("daily", "SYNTHETIC_KEY_A"), ("backup", "SYNTHETIC_KEY_B")] {
-        // Legacy omission and the new explicit keep action both preserve keys.
-        for credential in [None, Some("keep")] {
-            let mut config = model(&format!("{name}-edited"));
-            config["max_output_tokens"] = json!(256);
-            let mut params = json!({"name":name,"model":config});
-            if let Some(credential) = credential {
-                params["credential"] = json!(credential);
-            }
-            let public = request(&client, "settings.models.put", params).await;
-            assert_eq!(saved(&models_file)["models"][name]["api_key"], key);
-            assert_eq!(public["models"][name]["authentication"], "plain_file");
-            assert!(!public.to_string().contains(key));
-            assert_eq!(public["health"]["model"], "daily-edited");
-        }
+        let mut config = model(&format!("{name}-edited"));
+        config["max_output_tokens"] = json!(256);
+        let public = request(
+            &client,
+            "settings.models.put",
+            json!({"name":name,"model":config,"credential":"keep"}),
+        )
+        .await;
+        assert_eq!(saved(&models_file)["models"][name]["api_key"], key);
+        assert_eq!(public["models"][name]["authentication"], "plain_file");
+        assert!(!public.to_string().contains(key));
+        assert_eq!(public["health"]["model"], "daily-edited");
     }
     let headers = prompt_headers(&client, &listener, "daily-edited").await;
     assert!(headers.contains("authorization: bearer synthetic_key_a\r\n"));

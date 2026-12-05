@@ -711,9 +711,9 @@ test('fork receipt after workspace switch keeps its original workspace', async t
  let release; let active='A';
  const frozen=snapshot({frozen:true,binding:{plugin_id:'missing',frozen:true}});
  const app=await page(t,async(method,params)=>{
-  if(method==='settings.workspaces.list') return {workspaces:[{id:'A',path:'/A'},{id:'B',path:'/B'}]};
-  if(method==='settings.workspace')return {workspace:'/A'};
-  if(method==='settings.workspaces.open'){active=params.id;return{id:params.id,path:'/'+params.id};}
+  if(method==='client.workspaces.list') return {workspaces:[{id:'A',path:'/A'},{id:'B',path:'/B'}]};
+  if(method==='settings.workspace')return {workspace:'/'+active};
+  if(method==='client.workspaces.open'){active=params.id;return{id:params.id,path:'/'+params.id};}
   if(method==='session.list')return active==='A'?[frozen]:[];
   if(method==='session.get')return params.session_id==='forkA'?snapshot({id:'forkA'}):frozen;
   if(method==='session.events')return [];

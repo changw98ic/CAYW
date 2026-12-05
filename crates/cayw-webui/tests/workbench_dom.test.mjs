@@ -156,16 +156,16 @@ test('workbench_dom: launch hash opens and scopes one workspace before runtime c
   const workspaceId = `workspace-${'b'.repeat(64)}`;
   const workspacePath = '/tmp/cayw-hash-workspace';
   const app = await setupApp(t, async method => {
-    if (method === 'settings.workspaces.list') return { workspaces: [{ id: workspaceId, path: workspacePath, state: 'registered' }] };
-    if (method === 'settings.workspaces.open') return { id: workspaceId, path: workspacePath, state: 'open', reused: true };
+    if (method === 'client.workspaces.list') return { workspaces: [{ id: workspaceId, path: workspacePath, state: 'registered' }] };
+    if (method === 'client.workspaces.open') return { id: workspaceId, path: workspacePath, state: 'open', reused: true };
     if (method === 'settings.workspace') return { workspace: workspacePath, known_workspaces: [workspacePath] };
     if (method === 'settings.tools') return { editor: { installed: false, install: '', start: '' }, trace: { installed: false, install: '', start: '' }, pi: { installed: false, install: '', start: '' } };
     if (method === 'session.list') return [];
     return {};
   }, { hash: `#workspace=${workspaceId}` });
 
-  const catalog = app.calls.findIndex(call => call.method === 'settings.workspaces.list');
-  const opened = app.calls.findIndex(call => call.method === 'settings.workspaces.open');
+  const catalog = app.calls.findIndex(call => call.method === 'client.workspaces.list');
+  const opened = app.calls.findIndex(call => call.method === 'client.workspaces.open');
   const health = app.calls.findIndex(call => call.method === 'runtime.health');
   assert.ok(catalog >= 0 && opened > catalog && health > opened, 'workspace is registered before its first runtime call');
   assert.equal(app.calls[catalog].workspace_id, undefined);

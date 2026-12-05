@@ -6,7 +6,7 @@ use cayw_ai::{CancellationToken, Model, Provider};
 use cayw_bridge::{AccessRequest, Limits, Provenance, Registry, RegistryPolicy, Visibility};
 use cayw_codemode::CapabilityError;
 use cayw_runtime::{
-    HeadlessConfig, PiCompatConfig, Runtime, RuntimeConfig, TaskDispatch, TaskInput, TaskIntent,
+    LocalConfig, PiCompatConfig, Runtime, RuntimeConfig, TaskDispatch, TaskInput, TaskIntent,
     TaskResources, WorkControl, WorkDispatchReply, WorkDispatchRequest, WorkOwner, WorkRouter,
     WorkRouterError, WorkSessionNotice, WorkSessionNoticeReply, WorkStatusReport,
     WorkTargetOutcome, WorkTaskQuery,
@@ -426,7 +426,7 @@ impl Workspaces {
             ));
         }
         self.call(
-            "settings.workspaces.open",
+            "client.workspaces.open",
             json!({"id":id}),
             CancellationToken::new(),
         )
@@ -440,7 +440,7 @@ impl Workspaces {
     async fn router_workspaces(&self) -> std::result::Result<Vec<Value>, WorkRouterError> {
         let value = self
             .call(
-                "settings.workspaces.list",
+                "client.workspaces.list",
                 json!({}),
                 CancellationToken::new(),
             )
@@ -664,7 +664,7 @@ impl Workspaces {
             return Err("workspace routing requires the default local Client".into());
         }
         match method {
-            "settings.workspaces.list" => {
+            "client.workspaces.list" => {
                 let _: Empty = serde_json::from_value(params)?;
                 let config_path = self
                     .inner
@@ -672,7 +672,7 @@ impl Workspaces {
                     .as_deref()
                     .unwrap_or(&self.inner.paths.config_file);
                 let configured_main = if config_path.try_exists()? {
-                    HeadlessConfig::load(config_path)?
+                    LocalConfig::load(config_path)?
                         .main_session_dir()
                         .map(Path::to_path_buf)
                 } else {
@@ -707,7 +707,7 @@ impl Workspaces {
                     "registration":"cayw init --workspace DIR"
                 }))
             }
-            "settings.workspaces.open" => {
+            "client.workspaces.open" => {
                 let open: Open = serde_json::from_value(params)?;
                 if cancel.is_cancelled() {
                     return Err("workspace open was cancelled before dispatch".into());
@@ -941,7 +941,7 @@ async fn open_workspace(
 ) -> Result<WorkspaceHost> {
     paths.validate_existing()?;
     let config_path = explicit_config.unwrap_or(&paths.config_file);
-    let headless = HeadlessConfig::load(config_path)?;
+    let headless = LocalConfig::load(config_path)?;
     let choice = cli_settings::model_choice(&paths)?;
     if let Some(message) = &choice.fallback {
         eprintln!("{message}");

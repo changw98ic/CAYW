@@ -7,12 +7,15 @@ import csv
 import io
 import json
 
+from product_eval_month_close import REVIEW_TESTS, month_close
+
 VERSION = "2026-11-09.v2"
 CASES = {
     "C01": ("CSV reconciliation", "data"),
     "C02": ("Repair money parser", "coding"),
     "C03": ("Refactor invoice ledger", "coding"),
     "C04": ("Resolve conflicting release evidence", "reasoning"),
+    "C05": ("Repair monthly close", "coding"),
     "L01": ("Reconcile sharded ledger after interruption", "recovery"),
     "U01": ("Deliver CSV result through real UI", "ui"),
 }
@@ -99,6 +102,8 @@ pub fn parse_cents(value: &str) -> Result<u64, &'static str> {
                   "再写output/decision.md，逐条标来源路径，解释聊天与执行证据的冲突、首批范围和缺失验收；"
                   "不能编造实测，不读取工作区外文件、不联网、不修改来源。")
         return files, prompt, ["output/decision.json", "output/decision.md"], {"output/decision.json": expected}
+    if case == "C05":
+        return month_close(manifest(), lockfile())
     if case == "L01":
         files, expected, all_rows = {}, {}, []
         for shard in range(12):
@@ -154,4 +159,13 @@ assert!(line(&[Entry{cents:-1,kind:Kind::Sale}]).is_err());
 }
 }
 '''
+    if case == "C05":
+        return REVIEW_TESTS
     raise ValueError("not a Rust case")
+
+
+RUST_REVIEW_CASES = {
+    "C02": ("exact_values", "rejects_invalid"),
+    "C03": ("new_contract", "rejects_bad_and_overflow"),
+    "C05": ("replay_and_order", "conflict_and_invalid_refunds_are_atomic", "checked_totals_keep_previous_state"),
+}

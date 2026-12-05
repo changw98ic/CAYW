@@ -3,53 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const TRACE_SCHEMA: &str = "cayw.trace.v1";
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Node {
-    pub id: String,
-    pub label: String,
-    pub module: String,
-    pub source: String,
-    #[serde(default)]
-    pub params: Value,
-    /// Optional JSON pointer into the incoming output; empty means the whole input.
-    #[serde(default)]
-    pub input_pointer: String,
-    pub implementation: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Edge {
-    pub from: String,
-    pub to: String,
-    #[serde(default)]
-    pub branch: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GraphPlan {
-    pub id: String,
-    pub label: String,
-    pub entry: String,
-    pub nodes: Vec<Node>,
-    pub edges: Vec<Edge>,
-    pub input: Value,
-    pub initial_state: Value,
-    pub context: Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NodeResult {
-    pub output: Value,
-    pub state: Value,
-    #[serde(default)]
-    pub branch: Option<String>,
-}
+pub use cayw_codemode::graph::{
+    Edge, GraphPlan, Node, NodeResult, NodeTrace, TRACE_SCHEMA, TraceEnvelope,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,35 +180,6 @@ pub struct Edit {
 pub struct Undo {
     pub expected_version: u64,
     pub target_version: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum NodeTrace {
-    Manifest {
-        plan: GraphPlan,
-    },
-    Started {
-        node_id: String,
-        input: Value,
-        state_before: Value,
-        #[serde(default)]
-        context_before: Value,
-        #[serde(default)]
-        seed: Option<Value>,
-    },
-    Completed {
-        node_id: String,
-        result: NodeResult,
-        elapsed_ms: f64,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TraceEnvelope {
-    pub schema: String,
-    pub trace: NodeTrace,
 }
 
 /// Trace 节点在工程上的挂载：文件版本 + 可选符号与源码位置。

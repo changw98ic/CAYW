@@ -444,14 +444,13 @@ async fn doctor_is_read_only_before_and_after_initialization() {
     assert_eq!(cleanup["status"], "warning");
     assert_eq!(cleanup["details"]["exists"], true);
     assert_eq!(cleanup["details"]["live_processes"], 0);
-    let legacy = report["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|check| check["name"] == "legacy_client_state")
-        .unwrap();
-    assert_eq!(legacy["status"], "warning");
-    assert_eq!(legacy["entries"].as_array().unwrap().len(), 4);
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|check| check["name"] != "legacy_client_state")
+    );
     let client_plugins = report["checks"]
         .as_array()
         .unwrap()
@@ -564,6 +563,103 @@ async fn serve_keeps_starting_with_a_corrupt_client_plugin_cleanup_record() {
             .unwrap()
             .unwrap()
             .success()
+    );
+}
+
+#[tokio::test]
+async fn local_lifecycle_ignores_the_old_model_without_rewriting_host_settings() {
+    let root = tempfile::tempdir().unwrap();
+    private_dir(root.path());
+    let home = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    assert!(
+        init(home.path(), first.path(), root.path())
+            .await
+            .status
+            .success()
+    );
+    let config = root.path().join("config.json");
+    let mut local = json!({
+        "model": {
+            "service":"openai", "api":"chat_completions", "id":"obsolete-model",
+            "base_url":"http://127.0.0.1:9/v1", "api_version":"v1",
+            "max_output_tokens":128, "api_key":"synthetic-obsolete-key"
+        },
+        "budgets":{"max_turns":7},
+        "permissions":[{"capability":"fs.read","arguments":{"path":"example.txt"}}]
+    });
+    std::fs::write(&config, serde_json::to_vec(&local).unwrap()).unwrap();
+    let output = init(home.path(), second.path(), root.path()).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(first_json_line(&output)["model_configured"], false);
+
+    // An unsupported model value must not block local startup or workspace opening.
+    local["model"]["service"] = json!("obsolete-service");
+    let original = serde_json::to_vec_pretty(&local).unwrap();
+    std::fs::write(&config, &original).unwrap();
+    let mut doctor = command(home.path(), first.path(), Some(root.path().as_os_str()));
+    doctor.arg("doctor");
+    let output = run(doctor).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let check = |name| checks.iter().find(|check| check["name"] == name).unwrap();
+    assert_eq!(check("configuration")["status"], "ok");
+    assert_eq!(check("model")["status"], "warning");
+    assert!(check("model").get("model").is_none());
+    assert!(!report.to_string().contains("synthetic-obsolete-key"));
+
+    let mut server = serve(home.path(), first.path(), root.path(), &[])
+        .spawn()
+        .unwrap();
+    let ready = read_ready(&mut server).await;
+    assert_eq!(ready["model_configured"], false);
+    assert_eq!(ready["configuration"]["max_turns"], 7);
+    assert_eq!(ready["configuration"]["exact_permission_count"], 1);
+    let mut start = command(home.path(), second.path(), Some(root.path().as_os_str()));
+    start.args(["start", "--ui", "none"]);
+    let output = run(start).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let opened = first_json_line(&output);
+    assert_eq!(opened["owned_client"], false);
+    let client = connect(&ready).await;
+    let settings = client
+        .request(
+            "client.workspace.call",
+            json!({
+                "workspace_id":opened["workspace_id"],
+                "rpc":{"method":"settings.workspace","params":{}}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings["model_available"], false);
+    client.close().await;
+    server.kill().await.unwrap();
+    server.wait().await.unwrap();
+    assert_eq!(std::fs::read(&config).unwrap(), original);
+    assert_private_file(&config);
+    assert!(!root.path().join("models.json").exists());
+    assert!(
+        !root
+            .path()
+            .join("workspaces")
+            .join(workspace_key(second.path()))
+            .join("model-selection.json")
+            .exists()
     );
 }
 
@@ -1012,6 +1108,23 @@ async fn model_cli_routes_to_the_requested_nonprimary_workspace() {
     )
     .unwrap();
 
+    for action in ["add", "put"] {
+        let mut implicit = command(
+            home.path(),
+            first_workspace.path(),
+            Some(root.path().as_os_str()),
+        );
+        implicit
+            .args(["models", action, "secondary", "--file"])
+            .arg(&model_path);
+        if action == "put" {
+            implicit.args(["--credential", "replace"]);
+        }
+        let rejected = run(implicit).await;
+        assert!(!rejected.status.success(), "models {action} must reject");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("--credential"));
+        assert!(!root.path().join("models.json").exists());
+    }
     let mut add = command(
         home.path(),
         first_workspace.path(),
@@ -1019,7 +1132,7 @@ async fn model_cli_routes_to_the_requested_nonprimary_workspace() {
     );
     add.args(["models", "add", "secondary", "--file"])
         .arg(&model_path)
-        .arg("--workspace")
+        .args(["--credential", "replace", "--workspace"])
         .arg(second_workspace.path());
     let added = run(add).await;
     assert!(
@@ -1503,6 +1616,32 @@ async fn client_owns_global_plugin_inventory_and_workspace_activations() {
         .unwrap();
     assert_eq!(primary_enabled["entries"][0]["enabled"], true);
     assert_eq!(primary_enabled["entries"][0]["available"], true);
+
+    // A different database does not give this workspace a second supervisor.
+    let mixed_db = root.path().join("mixed.sqlite");
+    let mixed_token = "explicit-token-for-mixed-plugin-test";
+    let mixed_serve = || {
+        let mut command = serve(
+            home.path(),
+            first_workspace.path(),
+            root.path(),
+            &[
+                "--offline",
+                "--db",
+                mixed_db.to_str().unwrap(),
+                "--token-env",
+                "MIXED_TEST_TOKEN",
+            ],
+        );
+        command.env("MIXED_TEST_TOKEN", mixed_token);
+        command
+    };
+    let rejected = run(mixed_serve()).await;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("local Client is already running"));
+    assert!(!mixed_db.exists());
+
     let secondary_before = client
         .request(
             "client.workspace.call",
@@ -1608,6 +1747,86 @@ async fn client_owns_global_plugin_inventory_and_workspace_activations() {
             .unwrap()
             .success()
     );
+    // The supported mixed form can take ownership after the first Client stops.
+    let mut mixed = mixed_serve().spawn().unwrap();
+    let ready = read_ready(&mut mixed).await;
+    assert_eq!(ready["database"], mixed_db.to_str().unwrap());
+    assert!(ready["client_file"].is_null());
+    assert!(ready["token_file"].is_null());
+    assert!(!root.path().join("client.json").exists());
+    let address = ready["listening"].as_str().unwrap().parse().unwrap();
+    let local_token = std::fs::read_to_string(root.path().join("ipc.token")).unwrap();
+    assert!(Client::connect(address, &local_token).await.is_err());
+    let mixed_client = Client::connect(address, mixed_token).await.unwrap();
+    let restored = mixed_client
+        .request("settings.plugins.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(restored["entries"][0]["available"], true);
+    let rejected = run(serve(
+        home.path(),
+        first_workspace.path(),
+        root.path(),
+        &["--offline"],
+    ))
+    .await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("local Client is already running"));
+
+    // Passing all three explicit inputs does not join the local Client.
+    let headless_db = root.path().join("headless.sqlite");
+    let explicit_config = root.path().join("config.json");
+    let mut headless = serve(
+        home.path(),
+        first_workspace.path(),
+        root.path(),
+        &[
+            "--offline",
+            "--db",
+            headless_db.to_str().unwrap(),
+            "--config",
+            explicit_config.to_str().unwrap(),
+            "--token-env",
+            "HEADLESS_TEST_TOKEN",
+        ],
+    )
+    .env("HEADLESS_TEST_TOKEN", mixed_token)
+    .spawn()
+    .unwrap();
+    let ready = read_ready(&mut headless).await;
+    let headless_client = Client::connect(
+        ready["listening"].as_str().unwrap().parse().unwrap(),
+        mixed_token,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        headless_client
+            .request("settings.plugins.list", json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        "settings_unavailable"
+    );
+    headless_client.close().await;
+    headless.kill().await.unwrap();
+
+    mixed_client.close().await;
+    assert!(
+        std::process::Command::new("/bin/kill")
+            .args(["-INT", &mixed.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        tokio::time::timeout(WATCHDOG, mixed.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+
     let mut changed = std::fs::read(&plugin_executable).unwrap();
     changed.push(0);
     std::fs::write(&plugin_executable, changed).unwrap();
@@ -1764,27 +1983,28 @@ async fn client_start_continues_with_identity_less_plugin_cleanup_block() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
     write_private(&root.path().join("plugins.json"), &inventory);
+    let activation_path = state_dir.join("architecture-plugins.json");
+    let cleanup_path = root.path().join("workspace-plugin-cleanup.json");
+    let activation_reason = "original activation failure";
+    let cleanup_reason = "prior cleanup is unconfirmed";
     write_private(
-        &state_dir.join("architecture-plugins.json"),
+        &activation_path,
         &json!({
-            "schema":"cayw.workspace-architecture-plugins.v2",
-            "entries":{"fixture":{"enabled":true,"last_error":null}}
+            "schema":"cayw.workspace-architecture-plugins.v1",
+            "entries":{"fixture":{"enabled":true,"last_error":activation_reason}}
         }),
     );
     write_private(
-        &root.path().join("workspace-plugin-cleanup.json"),
+        &cleanup_path,
         &json!({
-            "schema":"cayw.workspace-plugin-cleanup.v2",
+            "schema":"cayw.workspace-plugin-cleanup.v1",
             "entries":{key.clone():{
                 "workspace":canonical,
-                "plugins":{"fixture":{
-                    "message":"prior cleanup is unconfirmed",
-                    "instance":null,
-                    "process":null
-                }}
+                "plugins":{"fixture":{"message":cleanup_reason,"instance":null}}
             }}
         }),
     );
+    let original_cleanup = std::fs::read(&cleanup_path).unwrap();
 
     // The Client must publish readiness even though one plugin is blocked.
     let mut server = serve(home.path(), workspace.path(), root.path(), &["--offline"])
@@ -1808,6 +2028,36 @@ async fn client_start_continues_with_identity_less_plugin_cleanup_block() {
             .unwrap()
             .contains("cayw plugins clear fixture")
     );
+    let activation: Value =
+        serde_json::from_slice(&std::fs::read(&activation_path).unwrap()).unwrap();
+    assert_eq!(
+        activation["schema"],
+        "cayw.workspace-architecture-plugins.v2"
+    );
+    assert_eq!(
+        activation["entries"]["fixture"]["last_error"],
+        json!({"message":activation_reason,"outcome_unknown":true})
+    );
+    let mut doctor = command(home.path(), workspace.path(), Some(root.path().as_os_str()));
+    doctor.arg("doctor");
+    let output = run(doctor).await;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let plugin_check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "plugins")
+        .unwrap();
+    assert_eq!(
+        plugin_check["workspace_activations"]["fixture"]["last_error"]["message"],
+        activation_reason
+    );
+    let block = &plugin_check["workspace_cleanup_blocks"]["fixture"];
+    assert_eq!(block["message"], cleanup_reason);
+    assert!(block["process"].is_null());
+    assert_eq!(std::fs::read(&cleanup_path).unwrap(), original_cleanup);
+
     // The rest of the Client is usable.
     assert!(
         client
@@ -1837,6 +2087,9 @@ async fn client_start_continues_with_identity_less_plugin_cleanup_block() {
     .unwrap();
     assert_eq!(activation["entries"]["fixture"]["enabled"], true);
     assert!(activation["entries"]["fixture"]["last_error"].is_null());
+    let cleanup: Value = serde_json::from_slice(&std::fs::read(&cleanup_path).unwrap()).unwrap();
+    assert_eq!(cleanup["schema"], "cayw.workspace-plugin-cleanup.v2");
+    assert_eq!(cleanup["entries"], json!({}));
 
     client.close().await;
     let pid = server.id().unwrap();

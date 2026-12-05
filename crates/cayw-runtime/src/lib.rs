@@ -83,6 +83,8 @@ pub use context_overview::session_ledger_snapshot_from_model_requests;
 pub use error::{RuntimeError, StorageFailure, WorkerFailure};
 pub use fleet::{AgentRunMode, FleetMember, FleetMemberState, FleetView};
 pub use input::{ImageInput, TaskInput};
+#[doc(hidden)]
+pub use launch::LocalConfig;
 pub use launch::{HeadlessConfig, PiCompatConfig};
 pub use main_memory::{
     ApplyReport, MAX_MEMORY_ENTRY_ID_BYTES, MainMemory, MemoryCandidate, MemoryEntry, MemoryEvent,

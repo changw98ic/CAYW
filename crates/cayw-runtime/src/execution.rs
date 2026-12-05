@@ -1492,13 +1492,20 @@ impl AgentHooks for RequestFence {
             self.context
                 .check(&cancel)
                 .map_err(|error| error.to_string())?;
-            if let Err(error) = self.completion.check() {
-                // The Agent turns this hook error into a failure message. Keep
-                // the real reason so the caller still sees a rejected
-                // completion instead of an ordinary model failure.
-                let reason = error.to_string();
-                *lock(&self.rejection) = Some(error);
-                return Err(reason);
+            match self.completion.check(&cancel).await {
+                Ok(Some(page)) => {
+                    self.completion
+                        .stage_output(page)
+                        .map_err(|error| error.to_string())?;
+                    return Ok(cayw_agent::TurnDecision::Continue);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // Preserve the actual reason instead of reporting a model failure.
+                    let reason = error.to_string();
+                    *lock(&self.rejection) = Some(error);
+                    return Err(reason);
+                }
             }
             if self.context.route_pending() {
                 // One reminder, then a known failure. max_turns stays None on
@@ -1523,6 +1530,12 @@ impl AgentHooks for RequestFence {
         _turn: cayw_agent::TurnContext,
         _cancel: CancellationToken,
     ) -> Result<cayw_agent::NextTurnUpdate, String> {
+        if let Some(message) = self.completion.output_message() {
+            return Ok(cayw_agent::NextTurnUpdate {
+                messages: vec![message],
+                ..Default::default()
+            });
+        }
         if self.context.route_pending()
             && self.context.route_reminded.load(Ordering::Acquire)
             && !self.context.route_notice_sent.swap(true, Ordering::AcqRel)
@@ -1638,9 +1651,11 @@ async fn execute_with_cells(
     })?;
     let listener_context = context.clone();
     let started_tools = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+    let listener_completion = completion.clone();
     agent.subscribe(move |event, agent_cancel| {
         let ctx = listener_context.clone();
         let started_tools = started_tools.clone();
+        let completion = listener_completion.clone();
         async move {
             // Persist terminal bookkeeping before applying budgets/cancellation.
             let mut persisted = ctx.inner.store.append_agent_event(&ctx.lease, &event);
@@ -1704,6 +1719,11 @@ async fn execute_with_cells(
                 agent_cancel.cancel();
                 return Err(error.to_string());
             }
+            if let AgentEvent::MessageEnd { message } = &event {
+                completion
+                    .observe_message(message)
+                    .map_err(|error| error.to_string())?;
+            }
             match &event {
                 AgentEvent::ToolExecutionStart { call } => {
                     lock(&started_tools).insert(call.id.clone());
@@ -1763,7 +1783,7 @@ async fn execute_with_cells(
             Ok(())
         }
     });
-    const INSTRUCTION: &str = "Use execute_code with action=exec, script, yield_time_ms and max_output_tokens for bounded Luau cells. A timed reply can leave the VM running: use action=wait with its cell_id, cursor, yield_time_ms and max_output_tokens until status is terminal and has_more is false. wait resumes yield_control unless continue_execution=false. Use tool_search(query,limit) or ALL_TOOLS to discover names and toolDefinition(name) for needed schemas. Invoke capabilities with cayw.call(name, arguments). Helpers store/load retain versioned session values; text, image, audio and notify produce typed output. return a JSON value or cayw.emit(value). Discovery is not permission. Every exact invocation needs host authorization. Never replay uncertain effects. No ambient shell, network or filesystem APIs are available.";
+    const INSTRUCTION: &str = "Use execute_code action=exec with script for bounded Luau cells, or action=exec_graph with a graph plan to compile and execute it directly. To continue a live cell or read more output while working, use action=wait with its cell_id and next_cursor as cursor. At final answer, Runtime checks whether the original execution stopped and delivers any unread terminal output that fits its page budget. wait resumes yield_control unless continue_execution=false. Use tool_search(query,limit) or ALL_TOOLS to discover names and toolDefinition(name) for needed schemas. Invoke capabilities with cayw.call(name, arguments). Helpers store/load retain versioned session values; text, image, audio and notify produce typed output. return a JSON value or cayw.emit(value). Discovery is not permission. Every exact invocation needs host authorization. Never replay uncertain effects. No ambient shell, network or filesystem APIs are available.";
     let run = async {
         let approval_instruction = match inner.config.approval_mode {
             crate::ApprovalMode::ModelAuto => {
@@ -1845,7 +1865,10 @@ async fn execute_with_cells(
             return Ok(());
         }
         context.check(&context.cancel)?;
-        completion.check()
+        if completion.check(&context.cancel).await?.is_some() {
+            return Err(RuntimeError::Worker("unread cell output".into()));
+        }
+        Ok(())
     };
     let result = supervise_run(
         run,

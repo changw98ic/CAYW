@@ -26,7 +26,9 @@ target/debug/cayw-trace-debug \
   --web-addr 127.0.0.1:0
 ```
 
-启动后打开标准输出中的 `web_url`，输入网页令牌。`--session` 可重复指定，可观察多个会话。只能绑定本机地址。按 Ctrl+C 停止插件。
+启动后打开标准输出中的 `web_url`，输入网页令牌。`--session` 可重复指定，可观察同一个工作区的多个会话。只能绑定本机地址。按 Ctrl+C 停止插件。
+
+连接唯一的本地 Client 时，使用其 `client.workspaces.list` 返回的 ID，添加 `--workspace-id ID --workspace DIR`。健康检查和事件读取都经 `client.workspace.call` 路由；`DIR` 是同一个工作区的源码目录。观察主 Session 和另一个工作区的子 Session 时，为两边分别启动采集器，使用各自的工作区 ID、源码目录和追踪文件。连接没有工作区路由的独立 Headless Runtime 时，不传 `--workspace-id`，直接读取该 Runtime。
 
 追踪文件保存运行源码、输入、上下文、原始事件和全部内容版本。新文件权限为 `0600`，同一文件只允许一个插件进程打开。追踪文件不设置累计字节、事件、执行或内容版本数量上限。文件使用 SQLite 事务保存，原始事件按游标追加，只有变化的项目投影更新。旧 JSON 文件在首次打开时迁移：先保存字节完全相同的 `.json-evidence.json` 证据，再构建并同步临时数据库，最后原子替换原路径。迁移后同一路径仅使用 SQLite；磁盘、格式或事务错误直接报错。采集器只在事务中处理本批影响的项目。原始事件按会话和游标从数据库读取，正常启动只载入项目投影与采集进度。完整导出按需读取原始事件。网页 `/api/state` 使用 `cayw.trace.state.v1` 增量项目响应，原始事件展开时从认证的 `/api/events/{session}/{cursor}` 按需读取；磁盘文档导出格式仍为 `cayw.trace.v1`。
 
@@ -107,9 +109,11 @@ return {
 }
 ```
 
-`output` 和 `state` 必须存在，JSON 空值使用 `cayw.null`。`branch` 可省略，选择默认边；提供时必须匹配该节点的分支边。节点图要求无环，不设置固定节点数上限。`input_pointer` 是进入节点前原始输入的 JSON 路径，例如 `/payload/value`；空字符串表示整个输入。
+`execute_code` 的工具定义向模型提供 CAYW 的图计划和节点规范。模型决定本次任务的模块、节点和连线，并按该规范填写。`output` 和 `state` 必须存在，JSON 空值使用 `cayw.null`。省略 `branch` 时选择默认边，提供时必须匹配该节点的分支边。节点图要求无环。
 
-调用 `engine::script_for_plan(&plan)` 生成完整首轮脚本。真实执行通过 `cayw.emit` 输出 `cayw.trace.v1` 的 manifest、started、completed。Cells 先保存输出，Runtime 再发布带执行、任务、源码和输出游标的 `trace_node` 事件。插件核对 Core 的实际源码校验值与生成脚本一致，再核对节点顺序、分支、输入和进入前状态。节点自己的 `cayw.emit` 与 `_G.cayw.emit` 拒绝使用保留的追踪结构；普通 JSON 输出仍可用。追踪结构有误时，该图显示缺口，原始事件继续保存。原始输出不构成额外执行授权。
+`input_pointer` 从入口节点的 `plan.input` 或后续节点收到的上一步 `output` 中取值。省略或填空字符串时，节点收到完整输入。若输入是 `{"items":["a"]}`，`/items` 得到整个列表，`/items/0` 得到 `"a"`。指定的字段不存在时，原执行报错。要把宿主操作记到节点上，由该节点的函数体调用 `cayw.call`。
+
+将图计划作为 `execute_code` 的 `{"action":"exec_graph","plan":{...}}` 提交。CAYW 在内部编译，并把原始源码直接交给同一个 Luau 执行器。无需配置 MCP 编译服务，也无需把生成的源码复制回模型。图节点中的实际能力调用仍按原有流程授权。真实执行通过 `cayw.emit` 输出 `cayw.trace.v1` 的 manifest、started、completed。Cells 先保存输出，Runtime 再发布带执行、任务、源码和输出游标的 `trace_node` 事件。插件核对 Core 的实际源码校验值与生成脚本一致，再核对节点顺序、分支、输入和进入前状态。节点自己的 `cayw.emit` 与 `_G.cayw.emit` 拒绝使用保留的追踪结构；普通 JSON 输出仍可用。追踪结构有误时，该图显示缺口，原始事件继续保存。原始输出不构成额外执行授权。
 
 普通未接入节点声明的脚本仍显示能力调用与执行状态，但会明确列出缺少节点计划、输入和状态快照的部分；不能把普通调用日志当成完整可重新计算的节点图。
 

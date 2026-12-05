@@ -150,8 +150,12 @@ async fn binary_process_serves_real_luau_file_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = directory.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
+    let config = directory.path().join("runtime.json");
+    std::fs::write(&config, "{}\n").unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cayw"))
         .arg("serve")
+        .arg("--config")
+        .arg(config)
         .arg("--db")
         .arg(directory.path().join("sessions.db"))
         .arg("--workspace")
@@ -202,8 +206,12 @@ async fn binary_process_serves_real_luau_file_round_trip() {
 }
 
 async fn start_offline_binary(dir: &tempfile::TempDir) -> (tokio::process::Child, Client) {
+    let config = dir.path().join("runtime.json");
+    std::fs::write(&config, "{}\n").unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cayw"))
         .arg("serve")
+        .arg("--config")
+        .arg(config)
         .arg("--db")
         .arg(dir.path().join("session.db"))
         .arg("--workspace")

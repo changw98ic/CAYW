@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Real CLI -> authenticated WebUI -> Runtime smoke. Synthetic local fixtures only.
+"""Real CLI -> local WebUI -> Runtime smoke. Synthetic local fixtures only.
 Usage: python3 scripts/validate-product-workflows.py TARGET_DEBUG NEW_EVIDENCE_DIR
 macOS is the product acceptance platform. Other hosts only provide development evidence.
 """
 import concurrent.futures
-import json
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import select
 import signal
 import subprocess
 import sys
-import time
+import threading
 import urllib.error
 import urllib.request
 
@@ -89,14 +90,14 @@ try:
     count = len(rpc(ready, token, 'session.list'))
     # Reconnect reads existing state; no prompt is retried.
     assert len(rpc(ready, token, 'session.list')) == count
-    checks.append('authenticated real offline prompt, Host file effect, reconnect without replay')
+    checks.append('local offline prompt, Host file effect, reconnect without replay')
     model_key = 'synthetic-local-fixture-key'
     model = {'service':'openai', 'api':'chat_completions','api_version':'v1','id':'local-fixture',
              'base_url':'http://127.0.0.1:9/v1','max_output_tokens':64,'api_key':model_key}
-    rpc(ready, token, 'settings.models.put', {'name':'daily','model':model})
+    rpc(ready, token, 'settings.models.put', {'name':'daily','model':model,'credential':'replace'})
     rpc(ready, token, 'settings.models.use', {'name':'daily'}, good=False)
     bad = dict(model, max_output_tokens=0)
-    rpc(ready, token, 'settings.models.put', {'name':'daily','model':bad}, good=False)
+    rpc(ready, token, 'settings.models.put', {'name':'daily','model':bad,'credential':'replace'}, good=False)
     listed_models = rpc(ready, token, 'settings.models.list')
     public_daily = dict(model); public_daily.pop('api_key'); public_daily['authentication'] = 'plain_file'
     assert listed_models['models']['daily'] == public_daily
@@ -126,35 +127,38 @@ try:
     rejected_update = rpc(ready, token, 'settings.plugins.update', {'name':'process','descriptor':invalid}, good=False)
     assert not rejected_update['outcome_unknown'], rejected_update
     assert rpc(ready, token, 'settings.plugins.list')['entries'][0] == original
-    # Keep an unidentifiable failed process separate from the healthy plugin.
-    # Its cleanup block must not be cleared by update, disable, or remove.
+    # An executable that exits before the handshake tests confirmed exit, not
+    # unknown cleanup. The Runtime's exact-instance cleanup tests cover that separately.
     failing = json.loads(json.dumps(descriptor))
     failing['manifest']['name'] = 'failed-process'
-    failing['argv'] = ['idle-exit', str(workspace/'exit-gate')]
-    # /usr/bin/false is a real local process and cannot speak plugin IPC.
+    failing['argv'] = []
     failing['executable'] = '/usr/bin/false'
     if not Path(failing['executable']).exists(): failing['executable'] = '/bin/false'
     rpc(ready, token, 'settings.plugins.install', {'descriptor':failing})
     failed_enable = rpc(ready, token, 'settings.plugins.enable', {'name':'failed-process','approve_process':True}, good=False)
-    assert failed_enable['outcome_unknown'], failed_enable
+    assert failed_enable['code'] == 'plugin_error', failed_enable
+    assert failed_enable['outcome_unknown'] is False, failed_enable
+    assert 'confirmed process exit' in failed_enable['message'], failed_enable
     failed = next(entry for entry in rpc(ready, token, 'settings.plugins.list')['entries']
                   if entry['name'] == 'failed-process')
-    assert not failed['enabled'] and failed['cleanup_blocked'] and failed['last_error'], failed
-    repaired = json.loads(json.dumps(failing))
-    repaired['executable'] = descriptor['executable']
-    repaired['argv'] = descriptor['argv']
-    for method, params in [
-        ('settings.plugins.update', {'name':'failed-process','descriptor':repaired}),
-        ('settings.plugins.disable', {'name':'failed-process'}),
-        ('settings.plugins.remove', {'name':'failed-process'}),
-    ]:
-        blocked = rpc(ready, token, method, params, good=False)
-        assert blocked['outcome_unknown'], (method, blocked)
+    assert not failed['enabled'] and not failed['available'] and not failed['cleanup_blocked'], failed
+    assert failed['last_error']['outcome_unknown'] is False, failed
+    assert 'confirmed process exit' in failed['last_error']['message'], failed
+    updated = json.loads(json.dumps(failing))
+    updated['manifest']['version'] = '1.0.1'
+    rpc(ready, token, 'settings.plugins.update', {'name':'failed-process','descriptor':updated})
+    inactive = rpc(ready, token, 'settings.plugins.disable', {'name':'failed-process'}, good=False)
+    assert inactive['code'] == 'settings_error' and inactive['outcome_unknown'] is False, inactive
+    assert 'not enabled for this workspace' in inactive['message'], inactive
+    rpc(ready, token, 'settings.plugins.remove', {'name':'failed-process'})
     rpc(ready, token, 'settings.plugins.enable', {'name':'process','approve_process':True})
     # Make the management lock invalid: stop must fail before unloading, with
     # explicit uncertainty; repair only our fixture file and retry explicitly.
     data_dir = Path(env['CAYW_HOME'])
-    lock = data_dir/'init.lock'; backup_lock = data_dir/'init-lock.bak'
+    workspace_key = hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest()
+    activation_dir = data_dir/'workspaces'/workspace_key
+    assert (activation_dir/'architecture-plugins.json').is_file(), activation_dir
+    lock = activation_dir/'init.lock'; backup_lock = activation_dir/'init-lock.bak'
     assert not backup_lock.exists(), 'fixture lock backup already exists'
     lock.rename(backup_lock)
     lock_directory_created = False
@@ -173,7 +177,7 @@ try:
     rpc(ready, token, 'settings.plugins.disable', {'name':'process'})
     rpc(ready, token, 'settings.plugins.enable', {'name':'process','approve_process':True})
     checks.append('workspace architecture plugin registration, explicit approval and handshake; disable keeps an ordinary Session usable; failed update and failed enable remain explicit')
-    checks.append('an unidentifiable failed plugin keeps its cleanup block and rejects blind update, disable, and remove while an independent healthy plugin remains usable')
+    checks.append('a confirmed plugin exit leaves no cleanup block; update and removal succeed, and disable reports that the plugin was not enabled')
     checks.append('management persistence failure preserves live status and uncertainty; explicit retry after fixture repair')
     stop(child)
     child, restarted, token = launch('--offline', '--demo-authorized')
@@ -188,10 +192,8 @@ try:
     rpc(restarted, token, 'settings.plugins.remove', {'name':'process'})
     removed = rpc(restarted, token, 'settings.plugins.list')
     assert not removed['loaded']
-    assert len(removed['entries']) == 1, removed
-    retained_failure = removed['entries'][0]
-    assert retained_failure['name'] == 'failed-process' and retained_failure['cleanup_blocked'], retained_failure
-    checks.append('restart restores the healthy workspace plugin and durable ordinary Session; explicit disable precedes its global removal while the unrelated failed instance stays blocked')
+    assert not removed['entries'], removed
+    checks.append('restart restores the healthy workspace plugin and durable ordinary Session; explicit disable precedes its global removal')
     stop(child)
     # EOF at every explicit conf stage leaves both canonical local files byte-for-byte.
     config = root/'cayw'/'config.json'
@@ -205,28 +207,6 @@ try:
     assert 'expected `start`' in removed_command.stderr
     assert config.read_bytes() == original_config and models_file.read_bytes() == original_models
     checks.append('conf interruption and declined save preserve models.json; removed configure command is rejected without state changes')
-    # Cancel a real approval-waiting task using its current persisted identity.
-    (workspace/'cayw-demo.txt').unlink()
-    child, gated, token = launch('--offline')
-    cancel_session = rpc(gated, token, 'session.create', {'label':'cancel approval wait'})['id']
-    task = rpc(gated, token, 'task.enqueue', {'session_id':cancel_session,'text':'wait for file approval'})
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        running = pool.submit(rpc, gated, token, 'task.resume', {'task_id':task['id']})
-        deadline = time.monotonic()+30
-        while True:
-            snapshot = rpc(gated, token, 'session.get', {'session_id':cancel_session})
-            if snapshot['pending_approvals']: break
-            assert time.monotonic() < deadline, snapshot
-            time.sleep(.02)
-        current = rpc(gated, token, 'task.get', {'task_id':task['id']})
-        target = {key:current[key] for key in ['session_id','worker_id','attempt_id','fence']}
-        target['task_id'] = current['id']
-        assert rpc(gated, token, 'session.cancel', target)['cancelled']
-        running.result(timeout=40)
-    assert rpc(gated, token, 'task.get', {'task_id':task['id']})['state'] == 'cancelled'
-    assert not (workspace/'cayw-demo.txt').exists()
-    checks.append('cancel approval-waiting task by current Task/Attempt/fence; no file side effect')
-    stop(child)
     # Attach to an independently started unique Client; exiting WebUI keeps it.
     raw = subprocess.Popen([str(binaries/'cayw'),'serve','--offline','--workspace',str(workspace)],
         cwd=workspace,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
@@ -245,14 +225,14 @@ try:
     child, online, token = launch()
     rpc(online, token, 'settings.models.use', {'name':'daily'})
     assert rpc(online, token, 'runtime.health')['model'] == 'local-fixture'
-    rpc(online, token, 'settings.models.put', {'name':'second','model':dict(model,id='second')})
+    rpc(online, token, 'settings.models.put', {'name':'second','model':dict(model,id='second'),'credential':'replace'})
     rpc(online, token, 'settings.models.use', {'name':'second'})
     assert rpc(online, token, 'runtime.health')['model'] == 'second'
     rpc(online, token, 'settings.models.remove', {'name':'second'}, good=False)
     checks.append('live model activation and switch need no restart or model request; active removal is refused')
     # CLI import and explicit conf use the same selected workspace profile.
     model_file = evidence/'model.json'; model_file.write_text(json.dumps(dict(model,id='from-cli')))
-    cli('models','add','from-cli','--file',str(model_file))
+    cli('models','add','from-cli','--file',str(model_file),'--credential','replace')
     cli('models','use','from-cli')
     assert rpc(online, token, 'runtime.health')['model'] == 'from-cli'
     configured = json.loads(cli('conf', input='openai\n\nhttp://127.0.0.1:9/v1\nfrom-conf\nsynthetic-local-fixture-key\n64\n\n\ny\n').stdout)
@@ -295,9 +275,9 @@ try:
     assert other['owned_client'] is False and other['reused'] is True
     assert other['client'] == rebooted['client'] and other['url'] == rebooted['url']
     other_id = other['workspace_id']; assert other_id != 'local'
-    catalog = rpc(rebooted, token, 'settings.workspaces.list')
+    catalog = rpc(rebooted, token, 'client.workspaces.list')
     assert any(entry['id'] == other_id and entry['path'] == str(alternate) for entry in catalog['workspaces'])
-    opened = rpc(rebooted, token, 'settings.workspaces.open', {'id':other_id})
+    opened = rpc(rebooted, token, 'client.workspaces.open', {'id':other_id})
     assert opened['id'] == other_id
     other_models = rpc(rebooted, token, 'settings.models.list', workspace_id=other_id)
     assert other_models['default'] == 'configured' and other_models['selected'] == 'configured'
@@ -306,9 +286,59 @@ try:
     known = rpc(rebooted, token, 'settings.workspace', workspace_id=other_id)['known_workspaces']
     assert str(workspace) in known and str(alternate) in known
     assert rpc(rebooted, token, 'runtime.health')['model'] == 'offline-B'
+    checks.append('one Client and one WebUI route two workspaces; they share the device model list and keep separate sessions; opening the second workspace does not change the first')
+    # Local permission rules authorize the demo write without a human wait.
+    # Hold a synthetic response instead, so the task is live at cancellation.
+    request_seen = concurrent.futures.Future()
+    release_response = threading.Event()
+
+    class CancelModel(BaseHTTPRequestHandler):
+        def do_POST(self):
+            try:
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                request = json.loads(body)
+            except (OSError, TypeError, ValueError) as error:
+                request_seen.set_exception(error)
+                return
+            request_seen.set_result((self.path, request))
+            release_response.wait()
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), CancelModel) as fixture:
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            serving = pool.submit(fixture.serve_forever)
+            try:
+                base = f'http://127.0.0.1:{fixture.server_port}/v1'
+                rpc(rebooted, token, 'settings.models.put', {
+                    'name':'cancel-fixture', 'credential':'replace',
+                    'model':dict(model,id='cancel-fixture',base_url=base)})
+                rpc(rebooted, token, 'settings.models.use', {'name':'cancel-fixture'}, workspace_id=other_id)
+                cancel_session = rpc(rebooted, token, 'session.create', {'label':'cancel model wait'}, workspace_id=other_id)['id']
+                text = 'wait for the synthetic model'
+                task = rpc(rebooted, token, 'task.enqueue', {
+                    'session_id':cancel_session, 'text':text}, workspace_id=other_id)
+                running = pool.submit(rpc, rebooted, token, 'task.resume', {'task_id':task['id']}, workspace_id=other_id)
+                path, request = request_seen.result(timeout=30)
+                assert path == '/v1/chat/completions' and request['model'] == 'cancel-fixture', request
+                last = request['messages'][-1]
+                assert last['role'] == 'user' and last['content'] == [{'type':'text', 'text':text}], last
+                current = rpc(rebooted, token, 'task.get', {'task_id':task['id']}, workspace_id=other_id)
+                assert current['state'] == 'running', current
+                target = {key:current[key] for key in ['session_id','worker_id','attempt_id','fence']}
+                target['task_id'] = current['id']
+                assert rpc(rebooted, token, 'session.cancel', target, workspace_id=other_id)['cancelled']
+                running.result(timeout=40)
+                terminal = rpc(rebooted, token, 'task.get', {'task_id':task['id']}, workspace_id=other_id)
+                assert terminal['id'] == task['id'] and terminal['state'] == 'cancelled', terminal
+                snapshot = rpc(rebooted, token, 'session.get', {'session_id':cancel_session}, workspace_id=other_id)
+                assert snapshot['attempt'] is None and not snapshot['executions'], snapshot
+                assert not (alternate/'cayw-demo.txt').exists()
+            finally:
+                release_response.set()
+                fixture.shutdown()
+                serving.result()
+    checks.append('cancel the exact running Task/Attempt/fence while its loopback model is waiting; no tool or file effect starts')
     stop(other_command)
     stop(owner)
-    checks.append('one Client and one WebUI route two workspaces; they share the device model list and keep separate sessions; opening the second workspace does not change the first')
     def digest(path):
         value = hashlib.sha256()
         with open(path,'rb') as stream:

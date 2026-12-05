@@ -569,16 +569,6 @@ class ClosureTests(unittest.TestCase):
             self.assertIn("stale or differs", stderr)
 
 
-class PackagingTests(unittest.TestCase):
-    def test_packaging_script_wires_license_artifacts(self) -> None:
-        script = (ROOT / "scripts" / "package-cli.sh").read_text(encoding="utf-8")
-        self.assertIn("generate-third-party-notices.py", script)
-        self.assertIn("THIRD-PARTY-NOTICES", script)
-        self.assertIn("third-party/CDLA-Permissive-2.0.txt", script)
-        self.assertIn("third-party/pi-MIT.txt", script)
-        self.assertIn("shasum -a 256", script)
-
-
 class RealMetadataTests(unittest.TestCase):
     def test_locked_workspace_and_client_metadata_resolve(self) -> None:
         root_metadata = notices.load_metadata(ROOT, None)

@@ -131,6 +131,44 @@ impl CellManager {
             .expect("cell lock poisoned")
             .clone())
     }
+    /// Read the live manager's terminal, waiting only for terminal publication
+    /// already in progress. Running, paused and approval-blocked cells return
+    /// immediately. This never resumes or cancels a cell.
+    pub async fn stopped_record(
+        &self,
+        cell_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CellRecord>, CellError> {
+        let run = self.get(cell_id)?;
+        let mut changed = run.changed.subscribe();
+        loop {
+            {
+                let record = run.record.lock().expect("cell lock poisoned");
+                if !record.status.is_terminal() {
+                    return Ok(None);
+                }
+                if !run.live.load(Ordering::Acquire) {
+                    return Ok(Some(record.clone()));
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CellError::Closed),
+                result = changed.changed() => result.map_err(|_| CellError::Closed)?,
+            }
+        }
+    }
+
+    /// Read a terminal output page using the existing page budget and cursor.
+    /// No wait, continuation, or new execution is associated with this read.
+    pub fn stopped_page(&self, cell_id: &str, cursor: u64) -> Result<CellPage, CellError> {
+        let run = self.get(cell_id)?;
+        if run.live.load(Ordering::Acquire) {
+            return Err(CellError::Invalid("cell is still running".into()));
+        }
+        run.page(cursor, self.limits.default_page_tokens())
+    }
+
     pub fn notify_permission_wait(&self, cell_id: &str) {
         if let Ok(run) = self.get(cell_id) {
             run.waiting_permission.store(true, Ordering::Release);
@@ -405,10 +443,11 @@ impl CellManager {
                 let outputs = record.outputs.len() as u64;
                 let yielded = record.status == CellStatus::Yielded;
                 let dead = !run.live.load(Ordering::Acquire);
-                match progress_after {
-                    Some(baseline) => outputs > baseline || yielded || permission_yield || dead,
-                    None => outputs > request.cursor || yielded || permission_yield || dead,
-                }
+                dead || !run.publishing_return.load(Ordering::Acquire)
+                    && match progress_after {
+                        Some(baseline) => outputs > baseline || yielded || permission_yield,
+                        None => outputs > request.cursor || yielded || permission_yield,
+                    }
             };
             let publishing_terminal = run
                 .record
@@ -657,6 +696,7 @@ pub(crate) struct Run {
     shutdown_grace: Duration,
     stopped_at: Mutex<Option<tokio::time::Instant>>,
     finished: AtomicBool,
+    publishing_return: AtomicBool,
     pub(crate) record: Mutex<CellRecord>,
     pub(crate) journal: Arc<SqliteJournal>,
     pub(crate) reads: Arc<ReadCoordinator>,
@@ -693,6 +733,7 @@ impl Run {
             shutdown_grace: limits.shutdown_grace,
             stopped_at: Mutex::default(),
             finished: AtomicBool::new(!live),
+            publishing_return: AtomicBool::new(false),
             record: Mutex::new(record),
             journal,
             reads,
@@ -869,9 +910,14 @@ impl Run {
         if !self.exited.load(Ordering::Acquire)
             && error.is_none()
             && report.return_value != Value::Null
-            && let Err(mut fault) = self.emit(CellOutput::Json {
-                value: report.return_value,
-            })
+            && let Err(mut fault) = {
+                // An implicit return is final. Do not wake an output-driven
+                // wait with a running page while its terminal is published.
+                self.publishing_return.store(true, Ordering::Release);
+                self.emit(CellOutput::Json {
+                    value: report.return_value,
+                })
+            }
         {
             if let CellError::Capacity(diag) = &mut fault {
                 if diag.cell_id.is_none() {

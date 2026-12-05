@@ -15,10 +15,18 @@ use std::{
 /// Explicit host settings shared by the SDK client and `cayw serve --config`.
 /// Profiles do not grant permission; each invocation still uses the normal gate.
 /// This launch format supports pipe-based profiles, not terminal handoffs.
+pub type HeadlessConfig = LaunchConfig<Option<ProviderConfig>>;
+
+/// Local Client host settings discard the obsolete `model` without decoding it.
+/// Only the device catalog and workspace selection can choose a local model.
+#[doc(hidden)]
+pub type LocalConfig = LaunchConfig<Option<serde::de::IgnoredAny>>;
+
+#[doc(hidden)]
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct HeadlessConfig {
-    model: Option<ProviderConfig>,
+pub struct LaunchConfig<M> {
+    model: M,
     budgets: Budgets,
     scheduler: Scheduler,
     resources: crate::ResourcePolicy,
@@ -150,32 +158,73 @@ fn invalid(reason: &str) -> RuntimeError {
     RuntimeError::InvalidInput(format!("headless configuration {reason}"))
 }
 
+fn read_config_file(path: &Path) -> Result<Vec<u8>, RuntimeError> {
+    let mut file = File::open(path).map_err(|_| invalid("cannot be opened"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| invalid("cannot be inspected"))?;
+    if !metadata.is_file() {
+        return Err(invalid("must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| invalid("cannot be read"))?;
+    Ok(bytes)
+}
+
 impl HeadlessConfig {
     /// Read one explicitly named JSON file. Diagnostics never echo its values.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
-        let mut file = File::open(path).map_err(|_| invalid("cannot be opened"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| invalid("cannot be inspected"))?;
-        if !metadata.is_file() {
-            return Err(invalid("must be a regular file"));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|_| invalid("cannot be read"))?;
-        let config: Self = serde_json::from_slice(&bytes)
+        let config: Self = serde_json::from_slice(&read_config_file(path.as_ref())?)
             .map_err(|_| invalid("must be valid JSON with only supported fields and values"))?;
         if let Some(model) = &config.model {
             model.validate()?;
         }
-        if let Some(path) = &config.mcp_servers_file
+        config.validate_host_file()?;
+        Ok(config)
+    }
+
+    /// Explicit model selection, without reading credentials or making a request.
+    pub fn model(&self) -> Option<&ProviderConfig> {
+        self.model.as_ref()
+    }
+
+    /// Validate the explicit model and host settings without starting either.
+    pub fn into_runtime_config(self) -> Result<RuntimeConfig, RuntimeError> {
+        if let Some(model) = &self.model {
+            model.validate()?;
+        }
+        self.into_host_config()
+    }
+}
+
+impl LocalConfig {
+    /// Read local host settings without decoding their obsolete model field.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
+        let config: Self = serde_json::from_slice(&read_config_file(path.as_ref())?).map_err(|_| {
+            RuntimeError::InvalidInput(
+                "local host configuration must be valid JSON with only supported fields and values".into(),
+            )
+        })?;
+        config.validate_host_file()?;
+        Ok(config)
+    }
+
+    pub fn into_runtime_config(self) -> Result<RuntimeConfig, RuntimeError> {
+        self.into_host_config()
+    }
+}
+
+impl<M> LaunchConfig<M> {
+    fn validate_host_file(&self) -> Result<(), RuntimeError> {
+        if let Some(path) = &self.mcp_servers_file
             && (!path.is_absolute() || !path.is_file())
         {
             return Err(invalid(
                 "mcp_servers_file must be an absolute existing regular file",
             ));
         }
-        for target in &config.notification_targets {
+        for target in &self.notification_targets {
             if target.trim().is_empty()
                 || target.len() > 256
                 || target.chars().any(char::is_control)
@@ -185,12 +234,7 @@ impl HeadlessConfig {
                 ));
             }
         }
-        Ok(config)
-    }
-
-    /// Explicit model selection, without reading credentials or making a request.
-    pub fn model(&self) -> Option<&ProviderConfig> {
-        self.model.as_ref()
+        Ok(())
     }
 
     /// Directory override for the discoverable Client's main session.
@@ -233,10 +277,7 @@ impl HeadlessConfig {
 
     /// Validate the existing runtime/Host contract without starting a model or
     /// a process, creating a database, or opening a workspace execution store.
-    pub fn into_runtime_config(self) -> Result<RuntimeConfig, RuntimeError> {
-        if let Some(model) = &self.model {
-            model.validate()?;
-        }
+    fn into_host_config(self) -> Result<RuntimeConfig, RuntimeError> {
         let mut config = RuntimeConfig {
             resources: self.resources,
             content: self.content,
@@ -393,5 +434,43 @@ impl HeadlessConfig {
             });
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_decoder_skips_old_model_but_still_validates_host_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for model in [
+            r#"{"service":"unknown","api_key":"synthetic-obsolete-key"}"#,
+            r#"["synthetic-obsolete-key"]"#,
+        ] {
+            let bytes = format!(
+                r#"{{"model":{model},"budgets":{{"max_turns":7}},"main_session_dir":"/fixture/main"}}"#
+            );
+            std::fs::write(&path, &bytes).unwrap();
+            let local = LocalConfig::load(&path).unwrap();
+            assert_eq!(local.main_session_dir(), Some(Path::new("/fixture/main")));
+            assert_eq!(local.into_runtime_config().unwrap().max_turns, Some(7));
+            let Err(error) = HeadlessConfig::load(&path) else {
+                panic!("explicit Headless must still validate its model");
+            };
+            assert!(!error.to_string().contains("synthetic-obsolete-key"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+
+        for invalid in [
+            r#"{"model":null,"unsupported":true}"#,
+            r#"{"model":null,"budgets":{"unsupported":1}}"#,
+            r#"{"model":null,"budgets":{},"budgets":{}}"#,
+            r#"{"model":null,"mcp_servers_file":"relative.json"}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(LocalConfig::load(&path).is_err(), "{invalid}");
+        }
     }
 }

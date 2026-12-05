@@ -16,50 +16,17 @@ from pathlib import Path
 import platform
 import queue
 import secrets
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
+# -I omits the script directory from Python's module search path.
+sys.path.append(str(Path(__file__).resolve().parent))
+from validation_ipc import Client, RpcError
 
-class Client:
-    def __init__(self, address: str, token: str) -> None:
-        host, port = address.rsplit(":", 1)
-        self.connection = socket.create_connection((host, int(port)), timeout=30)
-        self.reader = self.connection.makefile("rb")
-        self.sequence = 0
-        self.request("hello", {"token": token})
-
-    def request(self, method: str, params: dict) -> object:
-        self.sequence += 1
-        identity = str(self.sequence)
-        frame = json.dumps({"version": 1, "id": identity, "method": method, "params": params}).encode()
-        if len(frame) > 1024 * 1024:
-            raise ValueError("request exceeds harness frame limit")
-        self.connection.sendall(frame + b"\n")
-        line = self.reader.readline(1024 * 1024 + 2)
-        if not line.endswith(b"\n") or len(line) > 1024 * 1024 + 1:
-            raise ValueError("missing, truncated or oversized IPC response")
-        result = json.loads(line)
-        if result.get("version") != 1 or result.get("id") != identity:
-            raise ValueError("mismatched IPC response identity or version")
-        if ("error" in result) == ("result" in result):
-            raise ValueError("IPC response requires exactly one result or error")
-        if "error" in result:
-            raise RuntimeError(json.dumps(result["error"]))
-        return result["result"]
-
-    def close(self) -> None:
-        self.reader.close()
-        self.connection.close()
-
-    def __enter__(self) -> Client:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
+CORE_PROTOCOL_VERSION = 4
 
 
 class Server:
@@ -123,28 +90,33 @@ def main() -> int:
             server = Server(binary, root, token, output)
             summary["startup_seconds"] = server.startup_seconds
             try:
-                with Client(server.address, token + "wrong"):
+                with Client(server.address, token + "wrong", timeout=30):
                     pass
-            except (RuntimeError, ValueError, OSError):
-                summary["checks"].append("wrong_token_rejected")
+            except RpcError as error:
+                if error.code != "unauthorized":
+                    raise
             else:
                 raise AssertionError("incorrect IPC token was accepted")
-            with Client(server.address, token) as control:
+            with Client(server.address, token, timeout=30) as control:
                 health = control.request("runtime.health", {})
-                assert health["status"] == "ok" and health["protocol_version"] == 1
+                assert health["status"] == "ok" and health["protocol_version"] == CORE_PROTOCOL_VERSION
+                summary["checks"].append("wrong_token_rejected")
                 snapshot = control.request("session.create", {"label": "independent IPC validation"})
                 identity = snapshot["id"]
                 summary["session_id"] = identity
                 approvals = []
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     def prompt() -> object:
-                        with Client(server.address, token) as sender:
+                        with Client(server.address, token, timeout=30) as sender:
                             return sender.request("session.prompt", {"session_id": identity, "text": "Run the offline file round trip."})
                     future = executor.submit(prompt)
                     deadline = time.monotonic() + 60
                     while not future.done():
                         if time.monotonic() >= deadline:
-                            control.request("session.cancel", {"session_id": identity})
+                            for task in control.request("session.tasks", {"session_id": identity}):
+                                if task["holds_slot"]:
+                                    target = {key: task[key] for key in ("session_id", "worker_id", "attempt_id", "fence")}
+                                    control.request("session.cancel", {**target, "task_id": task["id"]})
                             raise TimeoutError("offline task did not settle within harness deadline")
                         snapshot = control.request("session.get", {"session_id": identity})
                         for approval in snapshot["pending_approvals"]:
@@ -172,7 +144,9 @@ def main() -> int:
                 (output / "events.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
                 try:
                     control.request("session.events", {"session_id": identity, "after": cursor + 1, "limit": 7})
-                except RuntimeError:
+                except RpcError as error:
+                    if error.code != "session_error":
+                        raise
                     summary["checks"].append("future_cursor_rejected")
                 else:
                     raise AssertionError("future cursor was accepted")
@@ -180,7 +154,7 @@ def main() -> int:
                 saved_messages = final["messages"]
             server.stop()
             server = Server(binary, root, token, output)
-            with Client(server.address, token) as resumed:
+            with Client(server.address, token, timeout=30) as resumed:
                 recovered = resumed.request("session.get", {"session_id": identity})
                 assert recovered["id"] == identity and recovered["cursor"] == saved_cursor
                 assert recovered["messages"] == saved_messages
@@ -190,7 +164,7 @@ def main() -> int:
             server.stop()
             server = None
         summary["passed"] = True
-    except (OSError, ValueError, AssertionError, RuntimeError, TimeoutError) as error:
+    except (OSError, EOFError, ValueError, AssertionError, RuntimeError) as error:
         summary["error"] = str(error)
     finally:
         if server is not None:

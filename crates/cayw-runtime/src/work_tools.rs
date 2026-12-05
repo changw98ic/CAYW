@@ -40,6 +40,8 @@ const NOTIFY_NEXT: &str = "work.notify.next";
 const NOTIFY_GET: &str = "work.notify.get";
 const NOTIFY_LIST: &str = "work.notify.list";
 const NOTIFY_SEND: &str = "notify.send";
+// Unlike target-based approval for notify.send, the main-session work scope
+// can submit an owned intent by ID without restating its configured target.
 const WORK_NOTIFY_SEND: &str = "work.notify.send";
 const PROACTIVE_TRIGGER: &str = "proactive.trigger";
 const MEMORY_STATUS: &str = "memory.status";

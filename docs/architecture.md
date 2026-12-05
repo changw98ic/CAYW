@@ -98,7 +98,7 @@ Core Only 是可嵌入库的组合，不要求每个 crate 都成为独立进程
 
 本地产品无需先配置模型。唯一 Client、TUI 和 WebUI 在工作区没有模型时仍可启动，也可创建和查询 Session；第一次执行 `prompt`、`enqueue` 或 `resume` 时才返回 `model_not_configured`。启动过程不弹出模型向导。`cayw conf` 是唯一交互式首次配置入口，不保留 `cayw configure`。
 
-本地模型方案保存在设备级的 `<CAYW_HOME>/models.json`：所有工作区（包括主 session 工作区）共用这一份列表，各自的选用保存在 `<CAYW_HOME>/workspaces/<目录摘要>/model-selection.json`。不读取或迁移旧的工作区模型列表及 `config.json.model`；完整显式 Headless 的 `--config` 保留独立模型配置语义（见[记忆、上下文与主动工作设计](memory-context-work.md#设备模型列表)）。模型密钥使用可选普通字段 `api_key`，可以明文保存在权限为 0600 的本地私有文件中；不使用 Keychain、加密、OAuth、`api_key_env` 或进程环境回填。新建方案时省略密钥表示模型服务不需要认证。编辑已有方案时，同一 `service`、`api`、`base_url` 和 `api_version` 下省略密钥保留原值；可用 `credential: keep/replace/remove` 显式控制凭据，兼容 `clear_api_key: true` 或 `api_key: null` 删除。删除不能同时提供新密钥，`clear_api_key` 不能与 keep/replace 冲突。凭据目标改变时，必须提供新密钥或显式清除，不能把旧密钥静默搬到新地址。启动输出、doctor、Settings RPC、Headless 客户端运行信息和公开模型视图都不能回显密钥。
+本地模型方案保存在设备级的 `<CAYW_HOME>/models.json`：所有工作区（包括主 session 工作区）共用这一份列表，各自的选用保存在 `<CAYW_HOME>/workspaces/<目录摘要>/model-selection.json`。本地 Client 不读取旧的工作区模型列表，跳过 `config.json` 中旧的 `model` 字段，继续读取同一文件中的宿主设置。它不改写文件，也不迁移旧密钥。完整显式 Headless 的 `--config` 保留独立模型配置语义（见[记忆、上下文与主动工作设计](memory-context-work.md#设备模型列表)）。模型密钥使用可选普通字段 `api_key`，可以明文保存在权限为 0600 的本地私有文件中；不使用 Keychain、加密、OAuth、`api_key_env` 或进程环境回填。`settings.models.put` 要求显式指定 `credential`：`keep` 保留已有方案的密钥，不传 `model.api_key`；`replace` 使用 `model.api_key` 中的新密钥；`remove` 保存为无需认证，不能同时提供新密钥。如果已保存密钥，`keep` 要求 `service`、`api`、`base_url` 和 `api_version` 都不变。启动输出、doctor、Settings RPC、Headless 客户端运行信息和公开模型视图都不能回显密钥。
 
 完全显式 Headless 与本地 Client 状态分开。显式 `--db`、`--token-env` 和 `--config` 运行只使用该配置中的 `model`，不读取或创建 `CAYW_HOME` 下的工作区模型状态。
 

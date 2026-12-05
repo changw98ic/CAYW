@@ -10,7 +10,7 @@ use cayw_runtime::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 const UNCONFIGURED_PROVIDER: &str = "unconfigured";
 const UNCONFIGURED_MODEL: &str = "unconfigured";
@@ -35,8 +35,34 @@ impl Provider for UnconfiguredProvider {
 
 pub enum Api {
     Sdk(Runtime),
-    Ipc(Client),
+    Ipc(IpcApi),
 }
+
+pub struct IpcApi {
+    client: Client,
+    workspace_id: Option<String>,
+}
+
+impl IpcApi {
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let value = match &self.workspace_id {
+            Some(id) => {
+                self.client
+                    .request(
+                        "client.workspace.call",
+                        json!({
+                            "workspace_id":id,
+                            "rpc":{"method":method,"params":params}
+                        }),
+                    )
+                    .await?
+            }
+            None => self.client.request(method, params).await?,
+        };
+        Ok(value)
+    }
+}
+
 pub struct Connections {
     pub execute: Api,
     pub observe: Api,
@@ -51,7 +77,7 @@ impl Connections {
             Connection::Local { workspace } => {
                 let paths = cayw_runtime::local_cli::LocalPaths::from_environment(workspace)?;
                 let (address, token) = paths.connect()?;
-                Self::ipc(address, token).await
+                Self::ipc(address, token, Some(&paths.workspace)).await
             }
             Connection::Sdk {
                 db,
@@ -115,20 +141,30 @@ impl Connections {
                 })
             }
             Connection::Ipc { address, token_env } => {
-                Self::ipc(*address, environment(token_env)?).await
+                Self::ipc(*address, environment(token_env)?, None).await
             }
         }
     }
 
-    async fn ipc(address: std::net::SocketAddr, token: String) -> Result<Self> {
-        let probe = Client::connect(address, token.clone()).await?;
-        let probe_api = Api::Ipc(probe);
-        let health = probe_api.health().await?;
-        probe_api.close().await;
+    async fn ipc(
+        address: std::net::SocketAddr,
+        token: String,
+        workspace: Option<&Path>,
+    ) -> Result<Self> {
+        let mut probe = IpcApi {
+            client: Client::connect(address, token.clone()).await?,
+            workspace_id: None,
+        };
+        let health = async {
+            if let Some(workspace) = workspace {
+                probe.workspace_id = Some(open_local_workspace(&probe.client, workspace).await?);
+            }
+            probe.request("runtime.health", json!({})).await
+        }
+        .await;
+        probe.client.close().await;
+        let health = health?;
         let config = client_config_from_health(&health)?;
-        let timeout_ms = config
-            .request_timeout
-            .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(0));
         let execute = Client::connect_with_config(address, token.clone(), config.clone()).await?;
         let observe = match Client::connect_with_config(address, token, config).await {
             Ok(client) => client,
@@ -138,11 +174,18 @@ impl Connections {
             }
         };
         Ok(Self {
-            execute: Api::Ipc(execute),
-            observe: Api::Ipc(observe),
+            execute: Api::Ipc(IpcApi {
+                client: execute,
+                workspace_id: probe.workspace_id.clone(),
+            }),
+            observe: Api::Ipc(IpcApi {
+                client: observe,
+                workspace_id: probe.workspace_id,
+            }),
             metadata: json!({
                 "type": "runtime", "mode": "ipc", "health": health,
-                "requested_model": health["model"], "request_timeout_ms": timeout_ms,
+                "requested_model": health["model"],
+                "request_timeout_ms": health["request_timeout_ms"],
             }),
         })
     }
@@ -152,6 +195,31 @@ impl Connections {
         self.observe.close().await;
     }
 }
+
+async fn open_local_workspace(client: &Client, workspace: &Path) -> Result<String> {
+    let catalog = client.request("client.workspaces.list", json!({})).await?;
+    let entries = catalog["workspaces"]
+        .as_array()
+        .ok_or_else(|| Failure::invalid("Client response has no workspace list"))?;
+    let entry = entries
+        .iter()
+        .find(|entry| {
+            entry["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path) == workspace)
+        })
+        .ok_or_else(|| {
+            Failure::invalid("workspace is not registered; run `cayw init --workspace DIR`")
+        })?;
+    let id = entry["id"]
+        .as_str()
+        .ok_or_else(|| Failure::invalid("Client workspace entry has no id"))?;
+    client
+        .request("client.workspaces.open", json!({"id":id}))
+        .await?;
+    Ok(id.to_owned())
+}
+
 pub(crate) fn parse_server_request_timeout(health: &Value) -> Result<Option<Duration>> {
     let Some(value) = health.get("request_timeout_ms") else {
         return Ok(None);
@@ -196,14 +264,8 @@ fn environment(name: &str) -> Result<String> {
 }
 impl Api {
     async fn close(&self) {
-        if let Self::Ipc(client) = self {
-            client.close().await;
-        }
-    }
-    pub async fn health(&self) -> Result<Value> {
-        match self {
-            Self::Sdk(rt) => Ok(serde_json::to_value(rt.health()?)?),
-            Self::Ipc(c) => Ok(c.request("runtime.health", json!({})).await?),
+        if let Self::Ipc(ipc) = self {
+            ipc.client.close().await;
         }
     }
     pub async fn create(&self, label: Option<String>) -> Result<SessionView> {
@@ -259,12 +321,13 @@ impl Api {
     pub async fn audit(&self, id: &str, after: u64, limit: usize) -> Result<Value> {
         match self {
             Self::Sdk(rt) => Ok(serde_json::to_value(rt.audit(id, after, limit)?)?),
-            Self::Ipc(c) => Ok(c
-                .request(
+            Self::Ipc(c) => {
+                c.request(
                     "session.audit",
                     json!({"session_id":id,"after":after,"limit":limit}),
                 )
-                .await?),
+                .await
+            }
         }
     }
     pub async fn enqueue(&self, id: &str, text: &str) -> Result<TaskRecord> {
@@ -309,16 +372,17 @@ impl Api {
             Self::Sdk(rt) => Ok(serde_json::to_value(
                 rt.approve(id, approval, choice, "sdk-user")?,
             )?),
-            Self::Ipc(c) => Ok(c
-                .request(
+            Self::Ipc(c) => {
+                c.request(
                     "approval.decide",
                     json!({"session_id":id,"approval_id":approval,"decision":choice}),
                 )
-                .await?),
+                .await
+            }
         }
     }
 }
-async fn rpc<T: DeserializeOwned>(client: &Client, method: &str, params: Value) -> Result<T> {
+async fn rpc<T: DeserializeOwned>(client: &IpcApi, method: &str, params: Value) -> Result<T> {
     Ok(serde_json::from_value(
         client.request(method, params).await?,
     )?)

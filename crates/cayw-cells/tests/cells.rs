@@ -885,7 +885,7 @@ async fn tool_search_default_and_explicit_limits_truncate_description_matches() 
 }
 
 #[tokio::test]
-async fn single_agent_entry_schema_has_only_exec_and_wait_and_no_session_override() {
+async fn single_agent_entry_schema_accepts_scripts_plans_and_waits_without_session_override() {
     let (_dir, _journal, _host, cells) = setup();
     let tool = CellTool::new(cells.clone());
     let definition = tool.definition();
@@ -911,6 +911,17 @@ async fn single_agent_entry_schema_has_only_exec_and_wait_and_no_session_overrid
             );
         }
     }
+    let graph = json!({
+        "action":"exec_graph", "yield_time_ms":0, "max_output_tokens":1024,
+        "plan":{"id":"graph","label":"Graph","entry":"start","nodes":[{
+            "id":"start","label":"Start","module":"test","implementation":"luau",
+            "source":"return {output=input,state=state}","params":{"arbitrary":[1,null]}
+        }],"edges":[],"input":null,"initial_state":{},"context":[]}
+    });
+    assert!(validator.validate(&graph).is_ok());
+    let mut invalid = graph;
+    invalid["plan"]["nodes"][0]["session_id"] = json!("other");
+    assert!(validator.validate(&invalid).is_err());
     // No artificial upper ceilings: unconfigured limits accept large values,
     // and omitted fields fall back to the documented defaults.
     for arguments in [

@@ -1213,18 +1213,26 @@ async fn rpc_work_pause_stop_proactive_trigger_and_notify_send_route_through_tar
     assert_eq!(stopped["targets"][0]["workspace"], "target");
     assert!(target.tasks(&target_session).unwrap()[0].cancel_requested);
 
+    let send_params = json!({
+        "work_id": work_id,
+        "target": "desk",
+        "content_ref": "done:1"
+    });
+    let removed = main
+        .call(
+            "work.notify.send",
+            send_params.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(removed.code, "method_not_found");
+    assert!(!main.workspace().join(".cayw-notifications.jsonl").exists());
+
     // RPC notify.send writes to the local outbox with truthful `queued` status
     // and no fabricated receipt_ref; host `notify.receipt` records real delivery.
     let sent = main
-        .call(
-            "notify.send",
-            json!({
-                "work_id": work_id,
-                "target": "desk",
-                "content_ref": "done:1"
-            }),
-            CancellationToken::new(),
-        )
+        .call("notify.send", send_params, CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(sent["status"], "queued");

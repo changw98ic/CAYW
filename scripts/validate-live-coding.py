@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in real-model C02 coding acceptance through the unique local Client.
+"""Opt-in real-model Rust coding acceptance through the unique local Client.
 
 Runs generated Rust tests. Uses a fresh isolated workspace/state, the product's
 ModelAuto approval path, a fixed offline Cargo profile and independent checks.
@@ -40,10 +40,11 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--case", choices=("C02", "C03"), default="C02")
     args = parser.parse_args()
     runtime, client = args.runtime.resolve(strict=True), args.client.resolve(strict=True)
     root = args.out.resolve()
-    pe.prepare("C02", root)
+    pe.prepare(args.case, root)
     workspace, review = root / "workspace", root / "review"
     private = root / "private"
     private.mkdir(mode=0o700)
@@ -95,8 +96,9 @@ def main():
     config["profiles"] = {"rust-tests": {"kind": "test", "program": tools["cargo"],
                           "args": test_args, "env": tool_environment, "allow_filter": False,
                           "io": {"kind": "pipes"}}}
+    inputs, _, _, _ = pe.fixtures(args.case)
     config["permissions"] = [{"capability": "fs.read", "arguments": {"path": name}}
-                             for name in ("src/lib.rs", "Cargo.toml", "Cargo.lock")]
+                             for name in inputs]
     config["permissions"].append({"capability": "test.run", "arguments": {"profile": "rust-tests"}})
     save(private / "cayw/config.json", config)
     model = {"service": "magpie", "api": "chat_completions", "api_version": "v1",
@@ -144,10 +146,12 @@ def main():
             ready = json.loads(ready_line)
             if not ready.get("listening"):
                 raise RuntimeError("Client did not become ready")
-            command(runtime, ["models", "add", "live", "--file", str(model_file), "--workspace", str(workspace)], "model-add")
+            credential = "replace" if "api_key" in model else "remove"
+            command(runtime, ["models", "add", "live", "--file", str(model_file),
+                              "--credential", credential, "--workspace", str(workspace)], "model-add")
             command(runtime, ["models", "use", "live", "--workspace", str(workspace)], "model-use")
             prefix = ["--workspace", str(workspace)]
-            session_id = result(command(client, prefix + ["create", "--label", "C02-live"], "create"))["id"]
+            session_id = result(command(client, prefix + ["create", "--label", f"{args.case}-live"], "create"))["id"]
             prompt_log = command(client, prefix + ["prompt", "--session", session_id, "--text", prompt,
                                                   "--cursor-file", str(private / "events.cursor.json")], "prompt")
             state = result(command(client, prefix + ["get", "--session", session_id], "final-state"))

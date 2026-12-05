@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 import select
 import signal
-import socket
 import subprocess
 import sys
 import time
+
+# -I omits the script directory from Python's module search path.
+sys.path.append(str(Path(__file__).resolve().parent))
+from validation_ipc import Client
 
 IPC_TOKEN = 'issue31-public-ipc-fixture-0000000000000000'
 WEB_TOKEN = 'issue31-public-web-fixture-1111111111111111'
@@ -58,38 +61,6 @@ def stop(child):
     return child.returncode
 
 
-class Ipc:
-    def __init__(self, address):
-        host, port = address.rsplit(':', 1)
-        self.socket = socket.create_connection((host, int(port)), timeout=10)
-        self.socket.settimeout(200)
-        self.file = self.socket.makefile('rwb', buffering=0)
-        self.count = 0
-        response = self.send({'version': 1, 'id': 'hello', 'method': 'hello',
-                              'params': {'token': IPC_TOKEN}})
-        if 'error' in response:
-            raise RuntimeError('fixture IPC authentication failed: ' + json.dumps(response))
-
-    def send(self, request):
-        self.file.write(json.dumps(request, separators=(',', ':')).encode() + b'\n')
-        response = json.loads(self.file.readline())
-        if response.get('id') != request['id']:
-            raise RuntimeError('IPC response identity mismatch')
-        return response
-
-    def call(self, method, params):
-        self.count += 1
-        response = self.send({'version': 1, 'id': 'fixture-' + str(self.count),
-                              'method': method, 'params': params})
-        if 'error' in response:
-            raise RuntimeError(method + ': ' + json.dumps(response['error']))
-        return response['result']
-
-    def close(self):
-        self.file.close()
-        self.socket.close()
-
-
 def normalize_ready(row):
     address = row.get('ipc_addr') or row.get('listening') or row.get('addr') or row.get('address')
     session = row.get('session_id') or row.get('session')
@@ -100,30 +71,27 @@ def normalize_ready(row):
 
 def task(directory, wait_read=False):
     configuration = json.loads((directory / 'ready.json').read_text())
-    ipc = Ipc(configuration['ipc_addr'])
     prefix = 'task-' + str(time.time_ns())
-    try:
+    with Client(configuration['ipc_addr'], IPC_TOKEN, timeout=200) as ipc:
         text = ('Run the waiting offline trace fixture with input.amount.' if wait_read else
                 'Run the initial offline trace condition fixture with input.amount.')
-        admitted = ipc.call('task.enqueue', {'session_id': configuration['session_id'],
-                                           'text': text})
+        admitted = ipc.request('task.enqueue', {'session_id': configuration['session_id'],
+                                                'text': text})
         save(directory / (prefix + '-admitted.json'), admitted)
         task_id = admitted['id']
         before = time.monotonic()
-        result = ipc.call('task.resume', {'task_id': task_id})
+        result = ipc.request('task.resume', {'task_id': task_id})
         save(directory / (prefix + '-result.json'), result)
         capture(directory, ipc, configuration, prefix, task_id,
                 (time.monotonic() - before) * 1000)
-    finally:
-        ipc.close()
 
 
 def capture(directory, ipc, configuration, prefix, task_id=None, elapsed_ms=None):
     events = []
     after = 0
     while True:
-        page = ipc.call('session.events', {'session_id': configuration['session_id'],
-                                          'after': after, 'limit': 32, 'wait_ms': 0})
+        page = ipc.request('session.events', {'session_id': configuration['session_id'],
+                                              'after': after, 'limit': 32, 'wait_ms': 0})
         if not page:
             break
         events.extend(page)
@@ -137,7 +105,7 @@ def capture(directory, ipc, configuration, prefix, task_id=None, elapsed_ms=None
                'elapsed_ms': elapsed_ms, 'last_cursor': after,
                'trace_events': len(trace), 'calls': len(calls),
                'writes': len([call for call in calls if call['name'] == 'fs.write']),
-               'tasks': ipc.call('session.tasks', {'session_id': configuration['session_id']}),
+               'tasks': ipc.request('session.tasks', {'session_id': configuration['session_id']}),
                'side_effect_sha256': digest(source) if source.exists() else None,
                'side_effect_mtime_ns': source.stat().st_mtime_ns if source.exists() else None}
     save(directory / (prefix + '-events.json'), events)
@@ -148,18 +116,14 @@ def capture(directory, ipc, configuration, prefix, task_id=None, elapsed_ms=None
 
 def inspect(directory):
     configuration = json.loads((directory / 'ready.json').read_text())
-    ipc = Ipc(configuration['ipc_addr'])
-    try:
+    with Client(configuration['ipc_addr'], IPC_TOKEN, timeout=200) as ipc:
         return capture(directory, ipc, configuration, 'inspect-' + str(time.time_ns()))
-    finally:
-        ipc.close()
 
 
 def approve_read(directory):
     configuration = json.loads((directory / 'ready.json').read_text())
-    ipc = Ipc(configuration['ipc_addr'])
-    try:
-        view = ipc.call('session.get', {'session_id': configuration['session_id']})
+    with Client(configuration['ipc_addr'], IPC_TOKEN, timeout=200) as ipc:
+        view = ipc.request('session.get', {'session_id': configuration['session_id']})
         expected = {'path': 'approval-input.json'}
         pending = [approval for approval in view['pending_approvals']
                    if approval['input']['capability'] == 'fs.read'
@@ -167,13 +131,11 @@ def approve_read(directory):
                    and approval['input']['target']['type'] == 'capability_call']
         if len(pending) != 1:
             raise RuntimeError('expected exactly one pending fixture read approval')
-        decision = ipc.call('approval.decide', {'session_id': configuration['session_id'],
-                                               'approval_id': pending[0]['id'],
-                                               'decision': 'allow_once'})
+        decision = ipc.request('approval.decide', {'session_id': configuration['session_id'],
+                                                   'approval_id': pending[0]['id'],
+                                                   'decision': 'allow_once'})
         save(directory / ('read-approval-' + str(time.time_ns()) + '.json'), decision)
         print(json.dumps(decision, ensure_ascii=False))
-    finally:
-        ipc.close()
 
 
 def shutdown(directory):
