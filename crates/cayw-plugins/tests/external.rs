@@ -508,20 +508,17 @@ async fn external_data_cannot_approve_or_expand_grants() {
 async fn handshake_mismatch_and_manifest_escalation_are_rejected() {
     for mode in ["version", "capabilities", "handshake_large"] {
         let registry = PluginRegistry::new();
-        let result = registry
+        let error = registry
             .load_external(config(mode), context(), CancellationToken::new())
-            .await;
-        if mode == "handshake_large" {
-            assert!(
-                result.as_ref().unwrap_err().outcome_unknown(),
-                "{mode}: {result:?}"
-            );
-        } else {
-            assert!(
-                matches!(result, Err(PluginError::Protocol(_))),
-                "{mode}: {result:?}"
-            );
-        }
+            .await
+            .unwrap_err();
+        // Terminate + wait confirmed the process exited, so this is a known
+        // start failure the host may retry, not an outcome-unknown state.
+        assert!(
+            matches!(error, PluginError::Unavailable(_)),
+            "{mode}: {error:?}"
+        );
+        assert!(!error.outcome_unknown(), "{mode}: {error:?}");
         assert!(registry.list().is_empty());
     }
 }
@@ -531,20 +528,20 @@ async fn handshake_timeout_and_cancel_do_not_load_plugin() {
     let registry = PluginRegistry::new();
     let mut configuration = config("handshake_hang");
     configuration.handshake_timeout = Duration::from_millis(200);
-    assert!(matches!(
-        registry
-            .load_external(configuration, context(), CancellationToken::new())
-            .await,
-        Err(PluginError::Timeout)
-    ));
+    let error = registry
+        .load_external(configuration, context(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PluginError::Unavailable(_)), "{error:?}");
+    assert!(!error.outcome_unknown(), "{error:?}");
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(matches!(
-        registry
-            .load_external(config("echo"), context(), cancel)
-            .await,
-        Err(PluginError::Cancelled)
-    ));
+    let error = registry
+        .load_external(config("echo"), context(), cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PluginError::Unavailable(_)), "{error:?}");
+    assert!(!error.outcome_unknown(), "{error:?}");
     let mut invalid = config("echo");
     invalid.shutdown_timeout = Duration::ZERO;
     assert!(matches!(
@@ -554,6 +551,25 @@ async fn handshake_timeout_and_cancel_do_not_load_plugin() {
         Err(PluginError::InvalidManifest(_))
     ));
     assert!(registry.list().is_empty());
+}
+
+#[tokio::test]
+async fn confirmed_handshake_failure_is_known_and_retryable() {
+    for _ in 0..2 {
+        let registry = PluginRegistry::new();
+        let mut configuration = config("handshake_hang");
+        configuration.handshake_timeout = Duration::from_millis(200);
+        let error = registry
+            .load_external(configuration, context(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PluginError::Unavailable(_)), "{error:?}");
+        assert!(!error.outcome_unknown(), "{error:?}");
+        assert!(registry.list().is_empty());
+    }
+    // A retry after a confirmed failure is not permanently blocked.
+    let registry = load("echo").await;
+    assert_eq!(registry.list().len(), 1);
 }
 
 #[tokio::test]

@@ -78,7 +78,12 @@ pub async fn run(workspace: &Path, explicit_config: Option<&Path>) -> Result<(),
             "message":"没有待核对的 Client 插件清理记录",
             "details":details,
         })),
-        Err(error) => checks.push(failed("client_plugin_cleanup", error.to_string())),
+        Err(error) => checks.push(warning(
+            "client_plugin_cleanup",
+            format!(
+                "Client 插件清理记录无法读取或校验；UI 插件保持不可用，Client 仍可启动；请修复或删除该记录：{error}"
+            ),
+        )),
     }
 
     match legacy_client_state(&paths) {
@@ -153,10 +158,7 @@ pub async fn run(workspace: &Path, explicit_config: Option<&Path>) -> Result<(),
     }
 
     #[cfg(feature = "plugins")]
-    checks.push(
-        crate::cli_plugins::doctor(&paths)
-            .map_err(|error| std::io::Error::other(error.to_string()))?,
-    );
+    checks.push(crate::cli_plugins::doctor(&paths));
     #[cfg(not(feature = "plugins"))]
     checks.push(warning("plugins", "当前二进制没有启用 plugins feature"));
 
@@ -185,6 +187,14 @@ fn client_plugins_check(summary: Value) -> Value {
         );
     }
     let entries = summary["entries"].as_array().expect("validated entries");
+    if let Some(error) = summary["cleanup_error"].as_str() {
+        return json!({
+            "name":"client_plugins",
+            "status":"warning",
+            "message":format!("Client UI 插件清理记录不可用；UI 插件保持不可用，Client 仍可启动；请修复或删除该记录：{error}"),
+            "summary":summary,
+        });
+    }
     let unknown = entries
         .iter()
         .filter(|entry| entry["status"] == "cleanup_unknown")

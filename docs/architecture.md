@@ -292,13 +292,15 @@ Device 持有会话、工作区与内容的权威事实。可信宿主可在安�
 
 plugin 分成两个角色。Client plugin 包括 TUI 和 WebUI，面向唯一 Client 连接；WorkspaceArchitecture plugin 包括 StrongFlow、JEv、Fusion、Observer 和本地 External 架构 plugin，按工作区启用。所有 plugin 进程都由唯一 Client 启动、停止和监管，plugin 不能绕过 Client 直接连接工作区，也不能给工作区创建第二套进程生命周期。
 
-可信 Native plugin 用 Cargo feature 静态链接，升级需重新编译；不承诺热替换 Rust ABI。External plugin 用独立进程、版本化 IPC，Client 限定启动配置、能力、权限、预算和生命周期。plugin manifest、角色、版本/代际与调用关联必须可核对。独立进程并不防止恶意本地代码访问其进程已经拥有的资源，不能把进程隔离当成安全沙箱。卸载只有在原 supervisor 与子进程完成退出核对后才结束。退出确认必须有上限；超时、终止失败、等待失败或持久化失败都保留未知状态和精确实例阻断，不能自动拉起同名 plugin 或重放原调用。
+可信 Native plugin 用 Cargo feature 静态链接，升级需重新编译；不承诺热替换 Rust ABI。External plugin 用独立进程、版本化 IPC，Client 限定启动配置、能力、权限、预算和生命周期。plugin manifest、角色、版本/代际与调用关联必须可核对。独立进程并不防止恶意本地代码访问其进程已经拥有的资源，不能把进程隔离当成安全沙箱。卸载只有在原 supervisor 与子进程完成退出核对后才结束。退出确认必须有上限；执行开始后超时、终止失败、等待失败或持久化失败都保留未知状态和精确实例阻断，不能自动拉起同名 plugin 或重放原调用。
+
+启动或握手阶段的失败按进程事实分类。进程从未启动，或终止并等待后确认进程已退出，说明这次启动没有交付调用，是已知失败：记录原因后可以显式重试，不再标成 `outcome_unknown`。只有无法确认的外部进程状态保留 `outcome_unknown`，而且只阻断该 plugin 实例，不阻断 Client、工作区或其他 plugin 启动。清理记录缺少进程身份，或来自旧代际且无法自动核对时，用户确认记录中的进程已停止后执行 `cayw plugins clear NAME` 显式丢弃；活进程必须先停止。清除只丢弃陈旧阻断，不改该 plugin 的启用意图。
 
 plugin 可贡献能力、状态、命令或供 UI 呈现的数据，但 UI 贡献不取得 Core 私有状态或新的执行权。TUI/WebUI 选择如何展示，用户动作仍经唯一 Client、公开接口及原审批/权限路径；模型或 plugin 提供的“批准”只作为数据处理。不先加入新的 UI 框架，也不要求所有 plugin 实现某种界面。
 
 普通 Chat 不依赖 StrongFlow/JEv/Fusion/Observer。普通 WorkspaceArchitecture plugin 不绑定普通 Session；它卸载、崩溃或缺失时，普通 Session 继续保持原状态，不能冻结。StrongFlow 是专用例外：StrongFlow Session 持久绑定流程版本、来源与义务，plugin 卸载或缺失时，原 Session 提示不可用并保持冻结，不在原地去掉义务或伪造完成。允许的转换是用户显式确认后，核对原执行已停止且没有未结未知效果，Fork 为新的普通 Session，保存来源会话/游标；原 Session 与证据保持原状，新会话重新获得自己的权限。
 
-恢复 plugin 须核对原角色、工作区、绑定、版本、实例/代际、清理记录及兼容条件；重新加载同版本并不当然解冻。已知未开始的失败可以显式重试；`outcome_unknown` 或清理未确认时禁止自动恢复。原 StrongFlow Session 恢复后仍按原流程继续，不能因 Fork 或 plugin 重载跳过验收。此处规定架构约束，不把现有 plugin 库、Runtime 接线和所有卸载/清理场景统称为已验收。
+恢复 plugin 须核对原角色、工作区、绑定、版本、实例/代际、清理记录及兼容条件；重新加载同版本并不当然解冻。确认从未启动的已知失败可以直接重试；`outcome_unknown`、活进程清理未确认或精确实例不可得时禁止自动恢复。缺少身份或陈旧的阻断记录由用户执行 `cayw plugins clear NAME` 明确丢弃，清除后再决定启用或禁用。原 StrongFlow Session 恢复后仍按原流程继续，不能因 Fork 或 plugin 重载跳过验收。此处规定架构约束，不把现有 plugin 库、Runtime 接线和所有卸载/清理场景统称为已验收。
 
 Observer 通过有界非阻塞诊断通道处理慢消费者与丢弃计数。它可以缺失，不能拦住已授权任务。执行授权、持久化和必要审计是主链事实，不能为了“诊断不阻塞”而跳过。JEv/Fusion 已有局部离线适配，结果/分歧不自动成为事实、审批或 StrongFlow 交付证据；真实服务、成本和产品集成按 [#17](https://github.com/changw98ic/CAYW/issues/17) 继续核验。
 
@@ -330,7 +332,7 @@ Server 负责远程绑定、认证吊销和路由；Device 使用自己主动建
 
 ## TUI、WebUI 与 VerifyTool
 
-TUI 和 WebUI 是可选 Client plugin。它们始终连接设备上的唯一 Client，再由 Client 按 `workspace_id` 路由到对应工作区 Runtime；它们不保存工作区独立连接地址、访问码、重连状态或 Runtime 进程生命周期。Client 统一启动、停止和监管两种界面进程。两种界面都负责展示事件、工具、审批、取消与恢复状态，而不自行执行隐藏工具或修改数据库。各自交付范围与验收以对应 Issue 和 `docs/validation/` 记录为准。
+TUI 和 WebUI 是可选 Client plugin。它们始终连接设备上的唯一 Client，再由 Client 按 `workspace_id` 路由到对应工作区 Runtime；它们不保存工作区独立连接地址、访问码、重连状态或 Runtime 进程生命周期。Client 统一启动、停止和监管两种界面进程。上一代 Client 留下的界面进程仍存活时，本次 Client 照常启动，只把该界面插件标为清理未确认（显示为 `cleanup_unknown`）并阻止它的下一次启动，另一个界面插件和其余功能不受影响；用户用 `client.plugins.stop` 加原 `launch_id` 停止该精确进程。清理记录无法读取或校验时，界面插件不可用并给出 doctor 警告，Client 仍然启动。两种界面都负责展示事件、工具、审批、取消与恢复状态，而不自行执行隐藏工具或修改数据库。各自交付范围与验收以对应 Issue 和 `docs/validation/` 记录为准。
 
 WebUI 默认只监听回环地址并免登录，仍严格校验 Host、Origin 与跨站请求。只有显式 `--lan IP:PORT` 才开放局域网；账户可选，未配置时允许访问并给出非阻塞提示，配置后使用账号密码与 HttpOnly 会话。账号配置以 WebUI 设置为主，仅允许真实回环连接且 Host 匹配本机管理地址的请求修改；不信任转发头。LAN 模式配对一个仅回环管理入口，与局域网入口共享状态，保存时立即应用并撤销旧登录。Client IPC 保留独立内部认证，不向浏览器暴露。UI 断连续读保存的事件游标，不自动再提交 prompt。历史模型用量未知时，TUI 和 WebUI 都必须先显示保留的预留和有限新增额度；用户确认前不创建 Task，拒绝后保留草稿。plugin 缺失、unknown、取消中、清理未确认和 Fork 确认都要显示真实状态，不能用“完成”掩盖。
 

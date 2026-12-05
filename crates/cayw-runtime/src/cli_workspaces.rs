@@ -20,41 +20,6 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Debug)]
-pub(crate) struct WorkspaceOpenError {
-    message: String,
-    code: &'static str,
-}
-
-impl WorkspaceOpenError {
-    #[cfg(feature = "plugins")]
-    fn from_error(error: Box<dyn Error>) -> Self {
-        let code = if let Some(error) = error.downcast_ref::<cayw_runtime::RuntimeError>() {
-            error.code()
-        } else if cli_settings::error_outcome_unknown(error.as_ref()) {
-            "workspace_outcome_unknown"
-        } else {
-            "settings_error"
-        };
-        Self {
-            message: error.to_string(),
-            code,
-        }
-    }
-
-    pub(crate) fn code(&self) -> &'static str {
-        self.code
-    }
-}
-
-impl std::fmt::Display for WorkspaceOpenError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl Error for WorkspaceOpenError {}
-
 struct ClientBridgePolicy;
 #[async_trait]
 impl RegistryPolicy for ClientBridgePolicy {
@@ -130,20 +95,6 @@ pub(crate) async fn cleanup_failed_setup<T>(
         Err(cleanup) => {
             Err(format!("{primary}; optional service cleanup also failed: {cleanup}").into())
         }
-    }
-}
-
-#[cfg(feature = "plugins")]
-async fn cleanup_failed_setup_error<T>(
-    resources: WorkspaceResources,
-    primary: WorkspaceOpenError,
-) -> Result<T> {
-    match resources.shutdown().await {
-        Ok(()) => Err(Box::new(primary)),
-        Err(cleanup) => Err(Box::new(WorkspaceOpenError {
-            message: format!("{primary}; optional service cleanup also failed: {cleanup}"),
-            code: "workspace_outcome_unknown",
-        })),
     }
 }
 
@@ -501,15 +452,13 @@ async fn open_workspace(
         paths: paths.clone(),
     };
     #[cfg(feature = "plugins")]
-    let restore_error = match settings.plugins.restore(&paths, &runtime).await {
-        Ok(()) => None,
-        Err(error) => Some(WorkspaceOpenError::from_error(error)),
-    };
-    #[cfg(feature = "plugins")]
-    if let Some(error) = restore_error {
-        drop(settings);
-        drop(runtime);
-        return cleanup_failed_setup_error(resources, error).await;
+    if let Err(error) = settings.plugins.restore(&paths, &runtime).await {
+        // Plugin restore only degrades the plugin subsystem. The workspace keeps
+        // opening, and doctor plus the settings RPC report the same reason.
+        eprintln!(
+            "cayw: workspace plugin restore failed in {}; the workspace continues without plugin supervision: {error}",
+            paths.workspace.display()
+        );
     }
     Ok(WorkspaceHost::new(
         runtime,

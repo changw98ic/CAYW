@@ -159,8 +159,6 @@ struct RoutedRpc {
 fn workspace_error(error: Box<dyn Error>) -> RpcError {
     let code = if let Some(error) = error.downcast_ref::<cayw_runtime::RuntimeError>() {
         error.code()
-    } else if let Some(error) = error.downcast_ref::<cli_workspaces::WorkspaceOpenError>() {
-        error.code()
     } else if cli_settings::error_outcome_unknown(error.as_ref()) {
         "workspace_outcome_unknown"
     } else {
@@ -717,8 +715,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if let Some(settings) = settings.as_ref()
         && let Err(error) = settings.plugins.restore(&settings.paths, &runtime).await
     {
-        drop(runtime);
-        return cli_workspaces::cleanup_failed_setup(workspace_resources, error.to_string()).await;
+        // Plugin restore only degrades the plugin subsystem. The Client keeps
+        // starting, and doctor plus the settings RPC report the same reason.
+        eprintln!(
+            "cayw: plugin restore failed; the Client continues without plugin supervision: {error}"
+        );
     }
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
