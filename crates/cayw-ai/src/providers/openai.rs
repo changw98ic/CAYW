@@ -485,6 +485,128 @@ struct DeferredCall {
     weight: usize,
 }
 
+// Magpie's queue recheck period (internal/gateway/concurrency.go: laneRecheck).
+// A kept-alive Chat Completions stream carries the refusal in-band without
+// another HTTP response or Retry-After header.
+const MAGPIE_LANE_RECHECK_MS: u64 = 5_000;
+
+fn temporary_rate_limit(error: &Value, from_magpie: bool) -> Option<&'static str> {
+    let may_be_rate_limit = |kind: &str| {
+        matches!(
+            kind,
+            "429" | "api_error" | "rate_limit_error" | "rate_limit_exceeded"
+        )
+    };
+    // A specific status or error kind takes precedence over the message text.
+    if error
+        .get("status")
+        .filter(|value| !value.is_null())
+        .is_some_and(|value| value.as_u64() != Some(429) && value.as_str() != Some("429"))
+        || ["type", "code"].into_iter().any(|field| {
+            let Some(value) = error.get(field).filter(|value| !value.is_null()) else {
+                return false;
+            };
+            !value.as_str().is_some_and(may_be_rate_limit) && value.as_u64() != Some(429)
+        })
+    {
+        return None;
+    }
+    let message = error
+        .as_str()
+        .or_else(|| error.get("message")?.as_str())?
+        .trim();
+    let message = if from_magpie {
+        let message = message
+            .strip_suffix(" (429: you can retry your request)")
+            .unwrap_or(message);
+        // Magpie's upstreamTold (internal/gateway/upstream_said.go) appends
+        // status, optional code and request ID to the vendor's message. The
+        // Chat stream may carry them only here, followed by gateway advice.
+        let vendor_line = message
+            .split_once("\nmagpie: ")
+            .map_or(message, |(vendor, _)| vendor);
+        if let Some((reason, details)) = vendor_line
+            .strip_suffix(')')
+            .and_then(|line| line.rsplit_once(" (HTTP "))
+        {
+            let fields = details
+                .split_once(", request id ")
+                .map_or(details, |(fields, _)| fields);
+            let (status, kind) = fields
+                .split_once(", ")
+                .map_or((fields, None), |(status, kind)| (status, Some(kind)));
+            if status != "429" || kind.is_some_and(|kind| !may_be_rate_limit(kind)) {
+                return None;
+            }
+            reason
+        } else {
+            message
+        }
+    } else {
+        message
+    };
+    let message = message.strip_prefix("OpenCode Go: ").unwrap_or(message);
+    if message.eq_ignore_ascii_case("Rate limit exceeded")
+        || message.eq_ignore_ascii_case("Rate limit exceeded.")
+        || message.eq_ignore_ascii_case("Rate limit exceeded. Please try again later.")
+    {
+        Some("Rate limit exceeded")
+    } else if message.eq_ignore_ascii_case("Retry when a slot is available")
+        || message.starts_with("Your workspace has reached the concurrency limit for this model")
+            && message.ends_with("retry when a slot is available.")
+    {
+        Some("Retry when a slot is available")
+    } else {
+        None
+    }
+}
+
+fn stream_error(error: &Value, temporary_reason: Option<&str>) -> String {
+    // The error is persisted in conversation history. Remote diagnostic text
+    // can contain credentials or private URLs, so report only recognized values.
+    let mut diagnostic = String::from("Provider returned a stream error");
+    for field in ["type", "code", "status"] {
+        let Some(value) = error.get(field) else {
+            continue;
+        };
+        let text = value.as_str();
+        let status = value
+            .as_u64()
+            .and_then(|number| u16::try_from(number).ok())
+            .or_else(|| text?.parse().ok())
+            .and_then(|number| reqwest::StatusCode::from_u16(number).ok());
+        if field != "type"
+            && let Some(status) =
+                status.filter(|status| status.is_client_error() || status.is_server_error())
+        {
+            diagnostic.push_str(&format!("; {field}={}", status.as_u16()));
+        } else if let Some(
+            kind @ ("api_error"
+            | "authentication_error"
+            | "context_length_exceeded"
+            | "insufficient_quota"
+            | "invalid_api_key"
+            | "invalid_request_error"
+            | "model_not_found"
+            | "not_found_error"
+            | "overloaded_error"
+            | "permission_error"
+            | "rate_limit_error"
+            | "rate_limit_exceeded"
+            | "server_error"
+            | "service_unavailable"),
+        ) = text
+        {
+            diagnostic.push_str(&format!("; {field}={kind}"));
+        }
+    }
+    if let Some(reason) = temporary_reason {
+        diagnostic.push_str(": ");
+        diagnostic.push_str(reason);
+    }
+    diagnostic
+}
+
 struct ResponseState {
     message: AssistantMessage,
     calls: BTreeMap<u64, PendingCall>,
@@ -530,11 +652,9 @@ impl ResponseState {
         &mut self,
         object: &Map<String, Value>,
         cancel: &CancellationToken,
+        primary: bool,
     ) -> Result<bool, String> {
         checkpoint(cancel).await?;
-        if object.get("error").is_some_and(|value| !value.is_null()) {
-            return Err("Provider returned a stream error".into());
-        }
         if let Some(id) = optional_string(object, "id")? {
             let weight = if self.message.response_id.is_none() {
                 id.len()
@@ -553,14 +673,31 @@ impl ResponseState {
             self.retained_weight += weight;
             stable_identity(&mut self.message.response_model, model, "model")?;
         }
-        if let Some(usage) = object.get("usage").filter(|value| !value.is_null()) {
+        let usage = object.get("usage").filter(|value| !value.is_null());
+        if let Some(usage) = usage {
             let weight = value_weight(usage, cancel).await?;
             self.retained_weight += weight;
             self.usage(usage)?;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
+            let from_magpie = self.message.provider == "magpie";
+            let reason = temporary_rate_limit(error, from_magpie);
+            if primary
+                && from_magpie
+                && reason.is_some()
+                && usage.is_none()
+                && self.message.usage_status == UsageStatus::Unknown
+                && self.message.content.is_empty()
+                && self.deferred_calls.is_empty()
+                && object.get("choices").is_none_or(|choices| {
+                    choices.is_null() || choices.as_array().is_some_and(Vec::is_empty)
+                })
+            {
+                self.message.retry_after_ms = Some(MAGPIE_LANE_RECHECK_MS);
+            }
+            return Err(stream_error(error, reason));
+        }
+        Ok(usage.is_some())
     }
 
     async fn drain_frame(&mut self, data: &str, cancel: &CancellationToken) -> Result<(), String> {
@@ -574,7 +711,7 @@ impl ResponseState {
         }
         let chunk = parse_response(data, cancel).await?;
         let object = chunk.as_object().ok_or("Stream JSON must be an object")?;
-        self.accept_header(object, cancel).await?;
+        self.accept_header(object, cancel, false).await?;
         Ok(())
     }
 
@@ -593,7 +730,7 @@ impl ResponseState {
             } else {
                 let chunk = parse_response(data, cancel).await?;
                 let object = chunk.as_object().ok_or("Stream JSON must be an object")?;
-                if self.accept_header(object, cancel).await? {
+                if self.accept_header(object, cancel, true).await? {
                     yield AssistantEvent::usage_update(&self.message);
                 }
                 let choices = object.get("choices").and_then(Value::as_array)

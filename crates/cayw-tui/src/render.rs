@@ -233,7 +233,14 @@ fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 }
                 lines.push(Line::default());
             }
-            if let Some(text) = &session.streaming_text {
+            if session.waiting_for_model_capacity() {
+                append_history(
+                    &mut lines,
+                    "Waiting for model capacity",
+                    inner.width,
+                    Color::Yellow,
+                );
+            } else if let Some(text) = &session.streaming_text {
                 append_history(
                     &mut lines,
                     "assistant · streaming",

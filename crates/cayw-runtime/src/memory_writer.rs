@@ -310,7 +310,7 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
     drop(runtime);
     drop(strong);
 
-    let Some((reservation_id, budget_root, provider, mut model)) = reserve_maintenance(
+    let Some((reservation_id, budget_root, mut dispatch)) = reserve_maintenance(
         &inner,
         &session_id,
         ReservationSpec {
@@ -334,10 +334,9 @@ async fn run_memory_writer(inner: Weak<Inner>, session_id: String, cancel: Cance
         return;
     };
 
-    model.max_output_tokens = Some(output_reserve);
+    dispatch.model.max_output_tokens = Some(output_reserve);
     let outcome = consume_maintenance_stream(
-        provider,
-        model,
+        dispatch,
         MEMORY_WRITER_SYSTEM_PROMPT,
         &prompt,
         cancel.clone(),

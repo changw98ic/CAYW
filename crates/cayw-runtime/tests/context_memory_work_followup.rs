@@ -3600,18 +3600,60 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Drive additional turns to push Turn 1's multi-message Luau tool turn into eviction + `StopReason::Length` compression/summary,
-    // then verify `session.maintenance.status` AND another turn with active compression!
+    // The worker's terminal report can schedule its own main-session turn.
+    // Submit later user turns through the normal queue and wait for each exact task.
+    let follow_up = |text: String| {
+        let client = &client1;
+        let workspace = &main_ws_id;
+        let session = &main_session;
+        let ws_call = &ws_call;
+        async move {
+            let task: cayw_runtime::TaskRecord = serde_json::from_value(
+                ws_call(
+                    client,
+                    workspace,
+                    "task.submit_follow_up",
+                    json!({
+                        "session_id": session,
+                        "request_id": uuid::Uuid::new_v4().to_string(),
+                        "text": text,
+                    }),
+                )
+                .await,
+            )
+            .unwrap();
+            tokio::time::timeout(watchdog, async {
+                loop {
+                    let observed: cayw_runtime::TaskRecord = serde_json::from_value(
+                        ws_call(client, workspace, "task.get", json!({"task_id": task.id})).await,
+                    )
+                    .unwrap();
+                    if !matches!(
+                        observed.state,
+                        cayw_runtime::TaskState::Queued | cayw_runtime::TaskState::Running
+                    ) {
+                        assert_eq!(
+                            observed.state,
+                            cayw_runtime::TaskState::Completed,
+                            "{observed:?}"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .expect("the submitted follow-up must reach its terminal state");
+        }
+    };
+
+    // Drive additional turns to push Turn 1's multi-message Luau tool turn
+    // into eviction and exercise StopReason::Length compression and summaries.
     for turn in 2..=6 {
-        ws_call(
-            &client1,
-            &main_ws_id,
-            "session.prompt",
-            json!({
-                "session_id": main_session,
-                "text": format!("第{turn}轮推进：{}", "主会话上下文压缩与多消息工具轮驱逐验证".repeat(16))
-            }),
-        )
+        follow_up(format!(
+            "第{turn}轮推进：{}",
+            "主会话上下文压缩与多消息工具轮驱逐验证".repeat(16)
+        ))
         .await;
     }
 
@@ -3671,17 +3713,8 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
         0
     );
 
-    // Add second memory fact (`MEM_FACT_TWO`) while Compression/Summary is active in the session!
-    ws_call(
-        &client1,
-        &main_ws_id,
-        "session.prompt",
-        json!({
-            "session_id": main_session,
-            "text": "继续对话并记住 MEM_FACT_TWO"
-        }),
-    )
-    .await;
+    // Add the second fact while context maintenance is active in the session.
+    follow_up("继续对话并记住 MEM_FACT_TWO".into()).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {

@@ -93,6 +93,189 @@ fn content_then_stop() -> String {
     data(chunk(json!({"content":"ok"}), Value::Null)) + &stopped()
 }
 
+#[tokio::test]
+async fn chat_stream_errors_preserve_recognized_details() {
+    for (error, expected) in [
+        (
+            json!({
+                "type": "rate_limit_error",
+                "code": "429",
+                "message": "Retry when a slot is available",
+            }),
+            "Provider returned a stream error; type=rate_limit_error; code=429: Retry when a slot is available",
+        ),
+        (
+            json!({"status": 503, "type": "overloaded_error"}),
+            "Provider returned a stream error; type=overloaded_error; status=503",
+        ),
+        (
+            json!("Rate limit exceeded"),
+            "Provider returned a stream error: Rate limit exceeded",
+        ),
+        (json!({}), "Provider returned a stream error"),
+    ] {
+        let body =
+            data(chunk(json!({"content":"partial"}), Value::Null)) + &data(json!({"error": error}));
+        let (provider, _) = fixture(body, "200 OK", 11).await;
+        let events: Vec<_> = provider
+            .stream(request(), CancellationToken::new())
+            .collect()
+            .await;
+        let Some(AssistantEvent::Error { message }) = events.last() else {
+            panic!("Expected a terminal error, got {events:?}");
+        };
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(message.response_id.as_deref(), Some("response-1"));
+        assert_eq!(message.usage_status, UsageStatus::Unknown);
+        assert_eq!(message.error_message.as_deref(), Some(expected));
+        assert_eq!(events.iter().filter(|event| event.is_terminal()).count(), 1);
+    }
+}
+
+const MAGPIE_CAPACITY_ERROR: &str = concat!(
+    "OpenCode Go: Your workspace has reached the concurrency limit for this model (6). ",
+    "Please retry when a slot is available. (429: you can retry your request)",
+);
+const MAGPIE_ANNOTATED_RATE_ERROR: &str = concat!(
+    "OpenCode Go: Rate limit exceeded. Please try again later. ",
+    "(HTTP 429, rate_limit_error, request id fixture-429)",
+);
+
+#[tokio::test]
+async fn magpie_recognizes_temporary_429_errors_after_http_200() {
+    for (service, error, wait_ms, expected) in [
+        (
+            "magpie",
+            MAGPIE_CAPACITY_ERROR,
+            Some(5_000),
+            "Provider returned a stream error; type=api_error: Retry when a slot is available",
+        ),
+        (
+            "magpie",
+            MAGPIE_ANNOTATED_RATE_ERROR,
+            Some(5_000),
+            "Provider returned a stream error; type=api_error: Rate limit exceeded",
+        ),
+        (
+            "magpie",
+            concat!(
+                "OpenCode Go: Your workspace has reached the concurrency limit for this model (6). ",
+                "Please retry when a slot is available. (HTTP 429)\nmagpie: Retry after a slot frees up.",
+            ),
+            Some(5_000),
+            "Provider returned a stream error; type=api_error: Retry when a slot is available",
+        ),
+        (
+            "openai",
+            MAGPIE_CAPACITY_ERROR,
+            None,
+            "Provider returned a stream error; type=api_error",
+        ),
+        (
+            "openai",
+            MAGPIE_ANNOTATED_RATE_ERROR,
+            None,
+            "Provider returned a stream error; type=api_error",
+        ),
+    ] {
+        let body = String::from(": keepalive\r\n\r\n")
+            + &data(chunk(json!({"role":"assistant","content":""}), Value::Null))
+            + &data(json!({"error":{"type":"api_error","message":error}}));
+        let (provider, _) = fixture(body, "200 OK", 11).await;
+        let mut input = request();
+        input.model.provider = service.into();
+        let events: Vec<_> = provider
+            .stream(input, CancellationToken::new())
+            .collect()
+            .await;
+        let Some(AssistantEvent::Error { message }) = events.last() else {
+            panic!("Expected a terminal error, got {events:?}");
+        };
+        assert_eq!(message.retry_after_ms, wait_ms, "{service}");
+        assert_eq!(message.error_message.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn magpie_does_not_offer_a_retry_for_a_refusal_with_output_usage_or_a_different_reason() {
+    let retry_message = MAGPIE_CAPACITY_ERROR;
+    for (prefix, error_frame, status, expected_usage) in [
+        (
+            data(chunk(json!({"content":"partial"}), Value::Null)),
+            json!({"error":{"code":429,"message":retry_message}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"code":429,"message":retry_message},"usage":{"prompt_tokens":3,"completion_tokens":1}}),
+            "200 OK",
+            UsageStatus::Reported,
+        ),
+        (
+            String::new(),
+            json!({"error":{"code":429,"message":retry_message},"choices":[{"index":0,"delta":{"reasoning_content":"partial"}}]}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"type":"insufficient_quota","code":429,"message":retry_message}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"status":503,"message":retry_message}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"type":"api_error","message":"Daily quota will reset at midnight (429: you can retry your request)"}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"type":"api_error","message":"OpenCode Go: Daily quota exhausted. (HTTP 429, rate_limit_error)"}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"type":"api_error","message":"OpenCode Go: Rate limit exceeded. Please try again later. (HTTP 429, insufficient_quota)"}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"type":"api_error","message":"OpenCode Go: Rate limit exceeded. Please try again later. (HTTP 503)"}}),
+            "200 OK",
+            UsageStatus::Unknown,
+        ),
+        (
+            String::new(),
+            json!({"error":{"type":"rate_limit_error","message":"Daily quota will reset at midnight"}}),
+            "429 Too Many Requests",
+            UsageStatus::Unknown,
+        ),
+    ] {
+        let (provider, _) = fixture(prefix + &data(error_frame), status, 11).await;
+        let mut request = request();
+        request.model.provider = "magpie".into();
+        let events: Vec<_> = provider
+            .stream(request, CancellationToken::new())
+            .collect()
+            .await;
+        let Some(AssistantEvent::Error { message }) = events.last() else {
+            panic!("Expected a terminal error, got {events:?}");
+        };
+        assert_eq!(message.usage_status, expected_usage);
+        assert_eq!(message.retry_after_ms, None);
+    }
+}
+
 // Break caught: Chat silently drops another protocol's replay items and signatures.
 #[tokio::test]
 async fn chat_rejects_foreign_protocol_metadata_before_networking() {
@@ -943,8 +1126,12 @@ async fn protocol_end_ignores_late_bytes_with_any_network_fragmentation() {
 #[tokio::test]
 async fn stream_errors_do_not_echo_remote_sensitive_values() {
     let marker = "fixture-remote-secret-not-for-history";
-    let body =
-        data(json!({"error":{"message":format!("key={marker} https://example.invalid/private")}}));
+    let body = data(json!({"error": {
+        "type": marker,
+        "code": "rate_limit_exceeded",
+        "status": "https://example.invalid/private",
+        "message": format!("key={marker} https://example.invalid/private"),
+    }}));
     let (provider, _) = fixture(body, "200 OK", 3).await;
     let events = provider
         .stream(request(), CancellationToken::new())
@@ -957,6 +1144,7 @@ async fn stream_errors_do_not_echo_remote_sensitive_values() {
         "remote error payload leaked into history"
     );
     assert!(!history.contains("https://example.invalid"));
+    assert!(history.contains("code=rate_limit_exceeded"));
 }
 
 #[tokio::test]

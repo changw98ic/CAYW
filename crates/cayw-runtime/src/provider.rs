@@ -1,11 +1,18 @@
 //! One explicit model-service configuration for a headless host.
 use crate::RuntimeError;
-use cayw_ai::{Model, Provider, providers::OpenAiProvider};
+use cayw_ai::{
+    AssistantStream, CancellationToken, Model, ModelRequest, Provider, ProviderCapacity,
+    providers::OpenAiProvider,
+};
 use cayw_providers::{AnthropicProvider, GeminiMode, GeminiProvider, ResponsesProvider};
 use reqwest::{Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +62,34 @@ pub struct ConfiguredProvider {
     pub model: Model,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct ModelRoute {
+    base_url: String,
+    credential: Option<[u8; 32]>,
+    model: String,
+}
+
+// Configured providers are built independently by each workspace and can be
+// rebuilt during model selection. Identical routes in this process share the
+// same capacity state for as long as any of their adapters is alive.
+static MODEL_CAPACITY: LazyLock<Mutex<HashMap<ModelRoute, Weak<ProviderCapacity>>>> =
+    LazyLock::new(Mutex::default);
+
+struct QueuedProvider {
+    provider: Arc<dyn Provider>,
+    capacity: Arc<ProviderCapacity>,
+}
+
+impl Provider for QueuedProvider {
+    fn stream(&self, request: ModelRequest, cancel: CancellationToken) -> AssistantStream {
+        self.provider.stream(request, cancel)
+    }
+
+    fn capacity(&self) -> Option<Arc<ProviderCapacity>> {
+        Some(self.capacity.clone())
+    }
+}
+
 fn invalid(reason: &str) -> RuntimeError {
     RuntimeError::InvalidInput(format!("model configuration {reason}"))
 }
@@ -67,6 +102,10 @@ impl ProviderConfig {
     /// host can select a gateway or a local fixture. Adapting the path does not
     /// mark that deployment as verified; see the provider README.
     pub fn validate(&self) -> Result<(), RuntimeError> {
+        self.validated_base_url().map(drop)
+    }
+
+    fn validated_base_url(&self) -> Result<Url, RuntimeError> {
         let expected_version = match (self.service, self.api) {
             (ProviderService::Openai, ProviderApi::ChatCompletions | ProviderApi::Responses) => {
                 "v1"
@@ -164,7 +203,7 @@ impl ProviderConfig {
         }
         // The host explicitly selected this deployment. The adapter appends its
         // protocol suffix to the existing base path. Acceptance is not verification.
-        Ok(())
+        Ok(base)
     }
 
     /// The explicit model name selected by the host.
@@ -259,8 +298,8 @@ impl ProviderConfig {
     /// Construct a lazy adapter without making a model request. A missing key means
     /// this configured local service explicitly uses no authentication.
     pub fn build(&self) -> Result<ConfiguredProvider, RuntimeError> {
-        self.validate()?;
-        let provider: Arc<dyn Provider> = match self.api {
+        let base_url = self.validated_base_url()?;
+        let mut provider: Arc<dyn Provider> = match self.api {
             ProviderApi::ChatCompletions => {
                 // Keep redirects and automatic retries off. Environment proxy
                 // discovery and TLS certificate verification stay at the reqwest default.
@@ -311,7 +350,25 @@ impl ProviderConfig {
             ProviderService::Openai => "openai",
             ProviderService::Anthropic => "anthropic",
             ProviderService::Gemini => "gemini",
-            ProviderService::Magpie => "magpie",
+            ProviderService::Magpie => {
+                let route = ModelRoute {
+                    base_url: base_url.as_str().trim_end_matches('/').to_owned(),
+                    credential: self.api_key.as_ref().map(|key| Sha256::digest(key).into()),
+                    model: self.id.clone(),
+                };
+                let mut routes = crate::lock(&MODEL_CAPACITY);
+                routes.retain(|_, gate| gate.strong_count() > 0);
+                let capacity = match routes.get(&route).and_then(Weak::upgrade) {
+                    Some(capacity) => capacity,
+                    None => {
+                        let capacity = Arc::new(ProviderCapacity::default());
+                        routes.insert(route, Arc::downgrade(&capacity));
+                        capacity
+                    }
+                };
+                provider = Arc::new(QueuedProvider { provider, capacity });
+                "magpie"
+            }
         };
         let mut model = Model::new(name, &self.id);
         model.max_output_tokens = Some(self.max_output_tokens);

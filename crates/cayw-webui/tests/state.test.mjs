@@ -107,6 +107,20 @@ test('wrapped durable agent updates drive live text and their terminal clears it
   assert.equal(view.liveText, '');
 });
 
+test('a model capacity wait survives attachment and clears when the model starts again', () => {
+  const waiting = {role:'assistant', content:[], stop_reason:'pending', retry_after_ms:5000};
+  const queued = {role:'assistant', content:[], stop_reason:'pending', error_message:'Waiting for model request capacity'};
+  const active = snapshot({state:'running', open_message:waiting});
+  let view = initial(active);
+  assert.equal(stateLabel(view.snapshot, view), '等待模型名额');
+  view = consumeEvents(view, [{cursor:11, event:{type:'agent', event:{type:'message_update', event:{type:'start', message:{content:[], stop_reason:'pending'}}}}}]);
+  assert.equal(stateLabel(view.snapshot, view), '运行中');
+  view = consumeEvents(view, [{cursor:12, event:{type:'agent', event:{type:'message_update', event:{type:'snapshot', message:queued}}}}]);
+  assert.equal(stateLabel(view.snapshot, view), '等待模型名额');
+  view = consumeEvents(view, [{cursor:13, event:{type:'agent', event:{type:'message_end', message:{...waiting, stop_reason:'aborted'}}}}]);
+  assert.equal(stateLabel(view.snapshot, view), '运行中');
+});
+
 test('tool errors and interrupted outcomes are visible even when the content is empty', () => {
   assert.match(messageText({ role: 'toolResult', content: [], is_error: true, outcome_unknown: true }), /中断/);
   assert.doesNotMatch(messageText({ role: 'toolResult', content: [], is_error: true, outcome_unknown: true }), /宿主|核对/);

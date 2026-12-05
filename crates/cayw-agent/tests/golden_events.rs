@@ -44,6 +44,7 @@ fn assistant(content: Vec<Content>, stop_reason: StopReason) -> AssistantMessage
         provider_metadata: Default::default(),
         stop_reason,
         error_message: None,
+        retry_after_ms: None,
         timestamp: 1_700_000_000_000,
         duration_ms: Some(5),
     }
