@@ -1,0 +1,166 @@
+name: Release packages
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+
+jobs:
+  macos:
+    name: macOS arm64 / DMG and tar.gz
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch locked dependencies
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked --target aarch64-apple-darwin
+          cargo fetch --locked --target aarch64-apple-darwin --manifest-path examples/headless-client/Cargo.toml
+      - name: Build the release downloads
+        run: |
+          sh scripts/package-cli.sh "$RUNNER_TEMP/cayw-bundle"
+          python3 -I scripts/package-release.py "$RUNNER_TEMP/cayw-bundle" "$RUNNER_TEMP/cayw-downloads"
+      - name: Verify the archive and install from the disk image
+        run: |
+          downloads="$RUNNER_TEMP/cayw-downloads"
+          (cd "$downloads" && shasum -a 256 -c ./*.sha256)
+          archives=("$downloads"/*.tar.gz)
+          images=("$downloads"/*.dmg)
+          unpacked=$(mktemp -d "$RUNNER_TEMP/cayw-unpacked.XXXXXX")
+          tar -xzf "${archives[0]}" -C "$unpacked"
+          (cd "$unpacked"/cayw-*-macos-arm64 && shasum -a 256 -c SHA256SUMS)
+          mount=$(mktemp -d "$RUNNER_TEMP/cayw-mounted.XXXXXX")
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${images[0]}"
+          trap 'hdiutil detach "$mount"' EXIT
+          (cd "$mount" && shasum -a 256 -c SHA256SUMS)
+          python3 -I scripts/validate-release-install.py "$mount" "$RUNNER_TEMP/cayw-macos-evidence"
+      - name: Upload macOS release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files-macos
+          path: ${{ runner.temp }}/cayw-downloads/
+          if-no-files-found: error
+      - name: Preserve macOS acceptance evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-macos
+          path: ${{ runner.temp }}/cayw-macos-evidence/
+          if-no-files-found: warn
+
+  linux:
+    name: Linux x86_64 / DEB and RPM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native packaging tools and fetch locked dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dpkg-dev file rpm
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path examples/headless-client/Cargo.toml
+      - name: Build the release downloads
+        run: |
+          sh scripts/package-cli.sh "$RUNNER_TEMP/cayw-bundle"
+          python3 -I scripts/package-release.py "$RUNNER_TEMP/cayw-bundle" "$RUNNER_TEMP/cayw-downloads"
+      - name: Install the DEB on Ubuntu and run the offline demo
+        run: |
+          downloads="$RUNNER_TEMP/cayw-downloads"
+          (cd "$downloads" && shasum -a 256 -c ./*.sha256)
+          # The unprivileged test users in both containers read the staged bundle.
+          chmod a+rx "$RUNNER_TEMP/cayw-bundle"
+          mkdir "$RUNNER_TEMP/cayw-deb-evidence"
+          docker run --rm \
+            -v "$downloads:/packages:ro" \
+            -v "$RUNNER_TEMP/cayw-bundle:/bundle:ro" \
+            -v "$RUNNER_TEMP/cayw-deb-evidence:/evidence" \
+            -v "$GITHUB_WORKSPACE/scripts/validate-release-install.py:/validate.py:ro" \
+            ubuntu:24.04 sh -eu -c '
+              apt-get update
+              apt-get install --no-install-recommends -y /packages/*.deb python3
+              chown nobody /evidence
+              runuser -u nobody -- python3 -I /validate.py /bundle /evidence/install
+            '
+      - name: Install the RPM on Fedora and run the offline demo
+        run: |
+          mkdir "$RUNNER_TEMP/cayw-rpm-evidence"
+          docker run --rm \
+            -v "$RUNNER_TEMP/cayw-downloads:/packages:ro" \
+            -v "$RUNNER_TEMP/cayw-bundle:/bundle:ro" \
+            -v "$RUNNER_TEMP/cayw-rpm-evidence:/evidence" \
+            -v "$GITHUB_WORKSPACE/scripts/validate-release-install.py:/validate.py:ro" \
+            fedora:44 sh -eu -c '
+              dnf install -y /packages/*.rpm python3 util-linux
+              chown nobody /evidence
+              runuser -u nobody -- python3 -I /validate.py /bundle /evidence/install
+            '
+      - name: Upload Linux release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files-linux
+          path: ${{ runner.temp }}/cayw-downloads/
+          if-no-files-found: error
+      - name: Preserve Linux acceptance evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-linux
+          path: |
+            ${{ runner.temp }}/cayw-deb-evidence/
+            ${{ runner.temp }}/cayw-rpm-evidence/
+          if-no-files-found: warn
+
+  publish:
+    name: Publish verified downloads
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-files-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/cayw-downloads
+      - name: Create the GitHub Release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/cayw-downloads
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          tag_ref="refs/tags/$GITHUB_REF_NAME"
+          revision=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "$tag_ref" "$tag_ref^{}" |
+            awk -v ref="$tag_ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }')
+          if [[ "$revision" != "$GITHUB_SHA" ]]; then
+            printf 'Release tag %s does not point to the tested commit %s\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          assets=()
+          for file in "cayw-$version-macos-arm64.tar.gz" "cayw-$version-macos-arm64.dmg" \
+                      "cayw_$version-1_amd64.deb" "cayw-$version-1.x86_64.rpm"; do
+            if [[ ! -f "$file" || ! -f "$file.sha256" ]]; then
+              printf 'Missing package/checksum for tag %s: %s\n' "$GITHUB_REF_NAME" "$file" >&2
+              exit 1
+            fi
+            sha256sum --check "$file.sha256"
+            assets+=("$file" "$file.sha256")
+          done
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "CAYW $version" --generate-notes \
+            --notes "[Installation and SHA-256 verification](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/release-packages.md)"

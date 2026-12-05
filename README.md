@@ -71,9 +71,9 @@ return { files = files, matches = matches }
 
 ## 本地体验
 
-macOS Apple Silicon 发行包解压后，在包目录运行 `sh install.sh` 即可安装 `cayw`、`cayw-tui`、`cayw-webui` 和 `cayw-client`，默认位置为 `~/.local/bin`。用 `--prefix DIR` 改到 `DIR/bin`；目标已有不同程序时需加 `--force`。脚本会核对 `SHA256SUMS`，不联网、不使用 sudo、不修改 shell 配置。`scripts/install-cli.sh` 是发行包安装入口，发布时位于包根目录并命名为 `install.sh`；从源码构建仍需下面的 Cargo 命令。
+从 [GitHub Releases](https://github.com/changw98ic/CAYW/releases) 下载与系统匹配的文件，按[安装指南](docs/release-packages.md)校验和安装。Apple 芯片 Mac 可打开 `.dmg` 或解压 `.tar.gz`，再运行包内的 `sh install.sh`，默认安装到 `~/.local/bin`。Linux x86_64 的 `.deb` 和 `.rpm` 分别通过 APT 和 DNF 安装。四个程序是 `cayw`、`cayw-tui`、`cayw-webui` 和 `cayw-client`。
 
-安装完整发行包后，在项目目录直接运行 `cayw` 即可启动或复用设备上唯一的 Client，并进入 TUI；`cayw start` 是同一入口。TUI 和 WebUI 都由这个 Client 统一连接和监管，不为每个工作区保存独立连接状态。网页是可选界面，使用 `cayw --ui web` 显式启动，本地默认免登录。显式 `--lan IP:PORT` 开放局域网访问，未配置账号时直接放行；在本机网页“设置 → 局域网访问账号”中可配置或修改可选账号，保存后立即应用于当前局域网入口；本地访问仍免登录。局域网启动同时提供仅回环可达的本机管理地址，普通远端访客不能配置账号。CLI 账户命令保留为备用。`--workspace DIR` 选择初始工作区；网页侧栏可连接或切换已经通过 `cayw init --workspace DIR` 登记的项目，旧工作区任务继续运行。各工作区保存独立的目录、SQLite、会话、模型选用和架构插件启用关系。网页“设置”可管理模型方案和本地 External 架构插件；模型切换用于后续任务，运行中任务保留原模型。插件先登记，再按工作区经显式批准启用；其进程仍由唯一 Client 统一启动和停止。普通聊天无需插件。详见[本地工作流](docs/local-workflows.md)。源码打包入口为 `sh scripts/package-cli.sh OUTPUT_DIRECTORY`（macOS arm64）。
+安装完整发行包后，在项目目录直接运行 `cayw` 即可启动或复用设备上唯一的 Client，并进入 TUI；`cayw start` 是同一入口。TUI 和 WebUI 都由这个 Client 统一连接和监管，不为每个工作区保存独立连接状态。网页是可选界面，使用 `cayw --ui web` 显式启动，本地默认免登录。显式 `--lan IP:PORT` 开放局域网访问，未配置账号时直接放行；在本机网页“设置 → 局域网访问账号”中可配置或修改可选账号，保存后立即应用于当前局域网入口；本地访问仍免登录。局域网启动同时提供仅回环可达的本机管理地址，普通远端访客不能配置账号。CLI 账户命令保留为备用。`--workspace DIR` 选择初始工作区；网页侧栏可连接或切换已经通过 `cayw init --workspace DIR` 登记的项目，旧工作区任务继续运行。各工作区保存独立的目录、SQLite、会话、模型选用和架构插件启用关系。网页“设置”可管理模型方案和本地 External 架构插件；模型切换用于后续任务，运行中任务保留原模型。插件先登记，再按工作区经显式批准启用；其进程仍由唯一 Client 统一启动和停止。普通聊天无需插件。详见[本地工作流](docs/local-workflows.md)。源码打包入口为 `sh scripts/package-cli.sh OUTPUT_DIRECTORY`（macOS arm64 或 Linux x86_64）。
 
 
 需要 **Rust 1.95+** 从源码运行离线示例：
@@ -117,4 +117,4 @@ cayw-client prompt --session SESSION_ID --text 'Run the offline demo'
 
 ## 许可证
 
-项目源码使用 [Apache License 2.0](LICENSE)。macOS 发行包另外包含按锁定依赖生成的 `THIRD-PARTY-NOTICES` 和所需第三方许可文本；这些文件也列入包内 `SHA256SUMS`。
+项目源码使用 [Apache License 2.0](LICENSE)。发行包包含按平台锁定依赖生成的 `THIRD-PARTY-NOTICES` 和所需第三方许可文本。

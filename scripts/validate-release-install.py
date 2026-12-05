@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Accept a real packaged macOS arm64 release, without a model or user state.
+"""Accept a real release installation without a model or user state.
 
-Usage: python3 scripts/validate-release-install.py BUNDLE NEW_EVIDENCE_DIRECTORY
+Usage: python3 -I scripts/validate-release-install.py BUNDLE NEW_EVIDENCE_DIRECTORY
+On macOS, run the bundle's installer in an isolated HOME. On Linux, test the
+already installed native package in /usr/bin against its staged bundle.
 Only logs, BUILD.json and hashes go into evidence. Ephemeral HOME/CAYW_HOME,
 IPC credentials and databases stay outside it. No paid/provider calls are made.
 """
@@ -49,24 +51,36 @@ def isolated_directory(processes):
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
-    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
-        raise SystemExit('Real release acceptance requires macOS arm64; this platform is unverified.')
+    system, machine = platform.system(), platform.machine()
+    macos = (system, machine) == ('Darwin', 'arm64')
+    if macos:
+        target = 'aarch64-apple-darwin'
+    elif (system, machine) == ('Linux', 'x86_64'):
+        target = 'x86_64-unknown-linux-gnu'
+    else:
+        raise SystemExit('Real release acceptance requires macOS arm64 or Linux x86_64.')
     bundle = Path(sys.argv[1]).resolve()
     evidence = Path(sys.argv[2]).resolve()
     evidence.mkdir(parents=True, exist_ok=False)
     manifest = json.loads((bundle / 'BUILD.json').read_text())
-    assert manifest['target'] == 'aarch64-apple-darwin', manifest
+    assert manifest['target'] == target, manifest
     assert manifest['runtime_features'] == ['plugins'], manifest
     shutil.copyfile(bundle / 'BUILD.json', evidence / 'BUILD.json')
-    summary = {'platform': platform.platform(), 'machine': platform.machine(),
+    summary = {'platform': platform.platform(), 'machine': machine,
                'build': manifest, 'fixture': 'synthetic sessions and offline demo; no real model',
                'binary_sha256': {p: digest(bundle / 'bin' / p) for p in PROGRAMS},
                'checks': [], 'passed': False,
                'limits': ['No historical release binary or cross-version database migration tested.',
-                          'Synthetic old executables exercise installer replacement only.',
-                          'TUI connected/quit tested; no full interactive terminal or browser UI acceptance here.',
-                          'SIGKILL interruption uses shell fixtures; no power-loss durability validation.',
-                          'BUILD.json remains package-only, not an installed provenance registry.']}
+                          'TUI connected/quit tested; no full interactive terminal or browser UI acceptance here.']}
+    if macos:
+        summary['limits'].extend([
+            'Synthetic old executables exercise installer replacement only.',
+            'SIGKILL interruption uses shell fixtures; no power-loss durability validation.',
+            'BUILD.json remains package-only, not an installed provenance registry.',
+        ])
+    else:
+        summary['distribution'] = platform.freedesktop_os_release()['PRETTY_NAME']
+        summary['limits'].append('Native package installation and offline smoke, not full Linux platform acceptance.')
     processes = []
     terminal_fds = []
     sequence = 0
@@ -78,7 +92,7 @@ def main():
         state = root / 'state'
         workspace = root / 'workspace'
         workspace.mkdir()
-        installed = home / '.local/bin'
+        installed = home / '.local/bin' if macos else Path('/usr/bin')
         env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'CAYW_HOME': str(state),
                'CAYW_MAIN_SESSION': str(root / 'main-session')}
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -109,7 +123,8 @@ def main():
             for program in PROGRAMS:
                 assert digest(installed / program) == summary['binary_sha256'][program]
                 assert os.access(installed / program, os.X_OK)
-            assert not (installed / '.cayw-install.lock').exists()
+            if macos:
+                assert not (installed / '.cayw-install.lock').exists()
 
         def launch(binary=None, offline=False):
             binary = binary or installed / 'cayw'
@@ -131,8 +146,9 @@ def main():
             assert child.poll() is None, ready
             return child, ready
 
-        def tui_smoke():
+        def tui_smoke(*, wait_for_supervision):
             # Bare installed cayw must open the real default TUI, not only parse help.
+            name = 'tui-supervised' if wait_for_supervision else 'tui'
             master, slave = pty.openpty()
             terminal_fds.append(master)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 110, 0, 0))
@@ -141,7 +157,7 @@ def main():
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-            log = (evidence / 'tui.pty.log').open('wb')
+            log = (evidence / f'{name}.pty.log').open('wb')
             try:
                 child = subprocess.Popen([str(installed / 'cayw')], cwd=workspace,
                     env=dict(env, TERM='xterm-256color'), stdin=slave, stdout=slave,
@@ -172,28 +188,39 @@ def main():
 
             deadline = time.monotonic() + WATCHDOG
             while not re.search(r'CAYW\s+•\s+connected', output.decode(errors='replace')):
-                assert child.poll() is None, 'TUI exited before connecting; see tui.pty.log'
+                assert child.poll() is None, f'TUI exited before connecting; see {name}.pty.log'
                 assert time.monotonic() < deadline, 'TUI readiness watchdog expired'
                 read_terminal()
             assert not list(state.rglob('models.json')), 'no-model TUI unexpectedly configured a model'
+            ledger = state / 'client-plugin-cleanup.json'
+            supervised_pid = None
+            if wait_for_supervision:
+                # The terminal can render before the Client commits its ownership record.
+                while not ledger.is_file():
+                    assert child.poll() is None, f'TUI exited before supervision; see {name}.pty.log'
+                    assert time.monotonic() < deadline, 'TUI supervision watchdog expired'
+                    read_terminal()
+                entries = json.loads(ledger.read_text())['processes']
+                assert len(entries) == 1 and entries[0]['plugin'] == 'tui'
+                supervised_pid = entries[0]['process']['pid']
+                os.kill(supervised_pid, 0)
             os.write(master, b'\x11')  # TUI Ctrl+Q; launcher must also reap its owned Client.
             deadline = time.monotonic() + WATCHDOG
             while child.poll() is None:
                 assert time.monotonic() < deadline, 'TUI shutdown watchdog expired'
                 read_terminal()
-            # Reaping can win the last PTY read. Drain already buffered output
-            # so a short-lived failure retains its real diagnostic, not just an
-            # opaque exit assertion. Keep the immediate Ctrl+Q above: it covers
-            # the real user-visible quit-before-Client-adoption race.
+            # Drain buffered diagnostics even if the launcher has already exited.
             while read_terminal(wait=0):
                 pass
-            (evidence / 'tui-exit.json').write_text(json.dumps({
+            (evidence / f'{name}-exit.json').write_text(json.dumps({
                 'returncode': child.returncode, 'quit_sent_after_connected': True,
+                'supervised_pid_before_quit': supervised_pid,
                 'output_bytes': len(output)}, indent=2) + '\n')
             assert child.returncode == 0, (
                 f'TUI quit did not finish cleanly: returncode={child.returncode}; '
                 f'PTY tail:\n{output[-4000:].decode(errors="replace")}')
             assert not (state / 'client.json').exists(), 'TUI launcher left Client discovery behind'
+            assert not ledger.exists(), 'Client left a TUI ownership record after shutdown'
 
         def stop(child):
             assert child.poll() is None, 'launcher exited unexpectedly'
@@ -216,16 +243,22 @@ def main():
                         if record.get('type') == ('result' if good else 'error'))
 
         try:
-            assert not state.exists()
-            install()
+            if macos:
+                assert not state.exists()
+                install()
+                assert not state.exists(), 'installer must not initialize application state'
             assert_installed()
-            assert not state.exists(), 'installer must not initialize application state'
             for program in PROGRAMS:
                 command([installed / program, '--help'])
-            summary['checks'].append('fresh default-prefix install of all four real packaged binaries; help; no state access')
+            summary['checks'].append(
+                'fresh default-prefix install of all four real packaged binaries; help; no state access'
+                if macos else 'all four native-package binaries under /usr/bin match the bundle and show help'
+            )
 
-            tui_smoke()
-            summary['checks'].append('bare installed cayw starts real no-model TUI in a PTY; connected readiness, Ctrl+Q and owned Client shutdown')
+            tui_smoke(wait_for_supervision=True)
+            summary['checks'].append('bare installed cayw starts the no-model TUI; Client records a live TUI before Ctrl+Q and clears ownership on shutdown')
+            tui_smoke(wait_for_supervision=False)
+            summary['checks'].append('installed TUI also exits cleanly when Ctrl+Q is sent as soon as the terminal shows connected')
 
             child, ready = launch()
             health = rpc(ready, 'runtime.health')
@@ -237,44 +270,47 @@ def main():
             assert rejected['code'] == 'model_not_configured' and rejected['outcome_unknown'] is False, rejected
             assert client('tasks', '--session', session_id)['result'] == []
             assert any(view['id'] == session_id for view in rpc(ready, 'session.list'))
-            before = hashes(installed)
-            refused = install(force=True, good=False)
-            assert '运行中的 CAYW' in refused.stderr
-            assert hashes(installed) == before
-            assert rpc(ready, 'runtime.health')['provider'] == 'unconfigured'
+            if macos:
+                before = hashes(installed)
+                refused = install(force=True, good=False)
+                assert '运行中的 CAYW' in refused.stderr
+                assert hashes(installed) == before
+                assert rpc(ready, 'runtime.health')['provider'] == 'unconfigured'
             stop(child)
-            summary['checks'].append('no-model installed WebUI/Client and independent IPC client; create/query, known prompt rejection, no task admitted; live upgrade refusal preserves running service')
+            summary['checks'].append(
+                'no-model installed WebUI/Client and independent IPC client; create/query, known prompt rejection, no task admitted'
+                + ('; live upgrade refusal preserves running service' if macos else '')
+            )
 
-            # A separately installed/running copy must also prevent mixing versions
-            # at the target prefix. This is the same candidate binary, not an old release.
-            alternate = root / 'other-prefix/bin'
-            shutil.copytree(installed, alternate)
-            child, ready = launch(alternate / 'cayw')
-            refused = install(force=True, good=False)
-            assert '运行中的 CAYW' in refused.stderr
-            assert hashes(installed) == before
-            assert client('get', '--session', session_id)['result']['id'] == session_id
-            stop(child)
-            summary['checks'].append('running Client/UI from another prefix blocks target installation; graceful restart preserves Session')
+            if macos:
+                # Check a running install at another prefix without mixing versions.
+                alternate = root / 'other-prefix/bin'
+                shutil.copytree(installed, alternate)
+                child, ready = launch(alternate / 'cayw')
+                refused = install(force=True, good=False)
+                assert '运行中的 CAYW' in refused.stderr
+                assert hashes(installed) == before
+                assert client('get', '--session', session_id)['result']['id'] == session_id
+                stop(child)
+                summary['checks'].append('running Client/UI from another prefix blocks target installation; graceful restart preserves Session')
 
-            state_before = hashes(state)
-            # Different executable bytes are intentional synthetic prior-version
-            # fixtures. They are never presented as a historical Rust release.
-            for program in PROGRAMS:
-                (installed / program).write_text('#!/bin/sh\n# synthetic prior install\nexit 0\n')
-                (installed / program).chmod(0o755)
-            old = hashes(installed)
-            install(good=False)
-            assert hashes(installed) == old
-            install(force=True)
-            assert_installed()
-            assert hashes(state) == state_before, 'installer changed persistent application data'
-            child, ready = launch()
-            assert rpc(ready, 'runtime.health')['provider'] == 'unconfigured'
-            assert client('get', '--session', session_id)['result']['id'] == session_id
-            assert client('tasks', '--session', session_id)['result'] == []
-            stop(child)
-            summary['checks'].append('different-file install rejects without --force; complete forced replacement preserves stopped state byte-for-byte; restart retains original Session without replay')
+                state_before = hashes(state)
+                # Different bytes here are synthetic prior-version executables.
+                for program in PROGRAMS:
+                    (installed / program).write_text('#!/bin/sh\n# synthetic prior install\nexit 0\n')
+                    (installed / program).chmod(0o755)
+                old = hashes(installed)
+                install(good=False)
+                assert hashes(installed) == old
+                install(force=True)
+                assert_installed()
+                assert hashes(state) == state_before, 'installer changed persistent application data'
+                child, ready = launch()
+                assert rpc(ready, 'runtime.health')['provider'] == 'unconfigured'
+                assert client('get', '--session', session_id)['result']['id'] == session_id
+                assert client('tasks', '--session', session_id)['result'] == []
+                stop(child)
+                summary['checks'].append('different-file install rejects without --force; complete forced replacement preserves stopped state byte-for-byte; restart retains original Session without replay')
 
             child, ready = launch(offline=True)
             demo = client('create', '--label', 'release offline fixture')['result']['id']

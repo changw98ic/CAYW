@@ -5,13 +5,17 @@ use cayw_ipc::RpcError;
 use cayw_runtime::local_cli::{read_private, save_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(not(target_os = "linux"))]
+use std::process::Command as StdCommand;
 use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
     net::SocketAddr,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command as StdCommand, Stdio},
+    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -24,7 +28,10 @@ use tokio::{
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(90);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "linux"))]
 const CLEANUP_SCHEMA: &str = "cayw.client-plugin-cleanup.v1";
+#[cfg(target_os = "linux")]
+const CLEANUP_SCHEMA: &str = "cayw.client-plugin-cleanup.linux.v1";
 const CLEANUP_FILE: &str = "client-plugin-cleanup.json";
 const RECENT_LIMIT: usize = 16;
 
@@ -63,12 +70,24 @@ struct State {
     recent: VecDeque<Value>,
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProcessIdentity {
     pid: u32,
     started: String,
     command: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessIdentity {
+    pid: u32,
+    started_seconds: u64,
+    started_microseconds: u32,
+    executable_device: u64,
+    executable_inode: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1237,6 +1256,7 @@ fn reap(state: &mut State) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn process_field_sync(pid: u32, field: &str) -> Result<Option<String>> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return Ok(None);
@@ -1250,6 +1270,7 @@ fn process_field_sync(pid: u32, field: &str) -> Result<Option<String>> {
     classify_process_field(output)
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn process_field(pid: u32, field: &str) -> Result<Option<String>> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return Ok(None);
@@ -1264,6 +1285,7 @@ async fn process_field(pid: u32, field: &str) -> Result<Option<String>> {
     classify_process_field(output)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn classify_process_field(output: std::process::Output) -> Result<Option<String>> {
     if output.status.success() {
         let value = String::from_utf8(output.stdout)?.trim().to_owned();
@@ -1283,6 +1305,33 @@ fn classify_process_field(output: std::process::Output) -> Result<Option<String>
     .into())
 }
 
+#[cfg(target_os = "linux")]
+fn process_identity_sync(pid: u32) -> Result<Option<ProcessIdentity>> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Ok(None);
+    }
+    let observed = match cayw_host::ProcessIdentity::observe(pid) {
+        Ok(identity) => identity,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // The kernel's executable handle identifies the loaded file even if its
+    // name changes during an update. Read it between two process observations.
+    let executable = std::fs::metadata(format!("/proc/{pid}/exe"));
+    if !observed.is_running()? {
+        return Ok(None);
+    }
+    let executable = executable?;
+    Ok(Some(ProcessIdentity {
+        pid,
+        started_seconds: observed.started_seconds,
+        started_microseconds: observed.started_microseconds,
+        executable_device: executable.dev(),
+        executable_inode: executable.ino(),
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn process_identity_sync(pid: u32) -> Result<Option<ProcessIdentity>> {
     let Some(started) = process_field_sync(pid, "lstart=")? else {
         return Ok(None);
@@ -1300,6 +1349,12 @@ fn process_identity_sync(pid: u32) -> Result<Option<ProcessIdentity>> {
     }))
 }
 
+#[cfg(target_os = "linux")]
+async fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
+    process_identity_sync(pid)
+}
+
+#[cfg(not(target_os = "linux"))]
 async fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     let Some(started) = process_field(pid, "lstart=").await? else {
         return Ok(None);
@@ -1325,6 +1380,7 @@ async fn identity_matches(identity: &ProcessIdentity) -> Result<bool> {
     Ok(process_identity(identity.pid).await?.as_ref() == Some(identity))
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn tui_process_has_exited(pid: u32) -> Result<bool> {
     // macOS may report a zombie's comm as `(cayw-tui)` rather than its
     // executable path. It is already dead, even while its launcher has not
@@ -1339,6 +1395,7 @@ async fn tui_process_has_exited(pid: u32) -> Result<bool> {
     tui_exit_state(output)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn tui_exit_state(output: std::process::Output) -> Result<bool> {
     let state = String::from_utf8(output.stdout)?;
     if output.status.success() && output.stderr.is_empty() && !state.trim().is_empty() {
@@ -1357,6 +1414,19 @@ fn tui_exit_state(output: std::process::Output) -> Result<bool> {
     .into())
 }
 
+#[cfg(target_os = "linux")]
+async fn validate_tui_process(pid: u32, expected: &Path) -> Result<Option<ProcessIdentity>> {
+    let Some(identity) = process_identity(pid).await? else {
+        return Ok(None);
+    };
+    let expected = std::fs::metadata(expected)?;
+    if (identity.executable_device, identity.executable_inode) != (expected.dev(), expected.ino()) {
+        return Err("foreground process is not the packaged cayw-tui binary".into());
+    }
+    Ok(Some(identity))
+}
+
+#[cfg(not(target_os = "linux"))]
 async fn validate_tui_process(pid: u32, expected: &Path) -> Result<Option<ProcessIdentity>> {
     let identity = process_identity(pid).await?;
     if tui_process_has_exited(pid).await? {
@@ -1375,6 +1445,20 @@ async fn validate_tui_process(pid: u32, expected: &Path) -> Result<Option<Proces
     Ok(Some(identity))
 }
 
+#[cfg(target_os = "linux")]
+async fn signal(pid: u32) -> Result<()> {
+    let pid = libc::pid_t::try_from(pid)?;
+    // SAFETY: callers pass the PID of an owned child or an observed process.
+    if unsafe { libc::kill(pid, libc::SIGINT) } == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 async fn signal(pid: u32) -> Result<()> {
     let status = Command::new("/bin/kill")
         .arg("-INT")

@@ -1,6 +1,6 @@
 # 本地工作流
 
-完整发行包包含同一源码版本构建的 `cayw`、`cayw-client`、`cayw-tui` 和 `cayw-webui`。首发范围是 macOS arm64。Core Only 可以单独安装 Runtime；UI 和 plugin 不是 Core 依赖。
+完整发行包包含同一源码版本构建的 `cayw`、`cayw-client`、`cayw-tui` 和 `cayw-webui`。各平台的包格式和已验收范围见[安装指南](release-packages.md)。Core Only 可以单独安装 Runtime；UI 和 plugin 不是 Core 依赖。
 
 ## 唯一 Client
 

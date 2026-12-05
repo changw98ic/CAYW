@@ -254,7 +254,11 @@ class PackageTests(unittest.TestCase):
 
         shim = self.root / 'shim'
         shim.mkdir()
-        executable(shim / 'uname', 'case "$1" in -s) echo Darwin;; -m) echo arm64;; esac\n')
+        executable(shim / 'uname', '''case "$1" in
+-s) printf '%s\\n' "${FIXTURE_OS:-Darwin}";;
+-m) printf '%s\\n' "${FIXTURE_ARCH:-arm64}";;
+esac
+''')
         executable(shim / 'git', '''case "$1" in
 status) exit 0;;
 rev-parse) echo 0123456789012345678901234567890123456789;;
@@ -284,7 +288,7 @@ for i, arg in enumerate(args):
         self.env = dict(os.environ, PATH=str(shim) + os.pathsep + os.environ['PATH'],
                         CARGO_TARGET_DIR='relative target with spaces',
                         CARGO_BUILD_TARGET='ignored-wrong-target', CARGO_FIXTURE_LOG=str(self.log))
-        for key in ('SOURCE_CHANGED', 'NOTICE_FAILURE', 'EMPTY_NOTICE'):
+        for key in ('SOURCE_CHANGED', 'NOTICE_FAILURE', 'EMPTY_NOTICE', 'FIXTURE_OS', 'FIXTURE_ARCH'):
             self.env.pop(key, None)
 
     def package(self, good=True, **env):
@@ -313,6 +317,18 @@ for i, arg in enumerate(args):
         checked = subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'],
                                  cwd=self.output, capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_linux_bundle_uses_native_target_without_the_macos_installer(self):
+        self.package(FIXTURE_OS='Linux', FIXTURE_ARCH='x86_64')
+        target = 'x86_64-unknown-linux-gnu'
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        for call in calls:
+            self.assertEqual(call[call.index('--target') + 1], target)
+        self.assertEqual(json.loads((self.output / 'BUILD.json').read_text())['target'], target)
+        self.assertFalse((self.output / 'install.sh').exists())
+        subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=self.output, check=True,
+                       capture_output=True)
 
     def test_notices_and_license_assets_are_checksummed(self):
         self.package()
