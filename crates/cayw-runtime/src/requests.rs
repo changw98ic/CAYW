@@ -205,6 +205,11 @@ fn catalog(inner: &Inner, host: &cayw_host::Host) -> Result<OperationCatalog, Ru
         &crate::bridge::effective_host_config(&inner.config),
         &service_policy_id(inner, &base_policy)?,
     )?;
+    if policy.operations.is_empty() {
+        // Every selected operation belongs to a disabled service. The request
+        // tools stay available; Runtime rejects the disabled IDs before dispatch.
+        return Ok(OperationCatalog::empty(identity));
+    }
     Ok(OperationCatalog::bind(
         identity,
         &operation_definitions(inner, host),
@@ -318,6 +323,11 @@ impl cayw_host::ExternalHost for ToolService<'_> {
         self.context
             .check(&cancel)
             .map_err(|error| CapabilityError::new(error.to_string()))?;
+        if name == "capability.request"
+            && let Some(reason) = self.context.inner.disabled_operation_reason(&arguments)
+        {
+            return Err(CapabilityError::new(format!("service disabled: {reason}")));
+        }
         let value = self
             .task
             .tools

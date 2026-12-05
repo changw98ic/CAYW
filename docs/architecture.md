@@ -102,6 +102,14 @@ Core Only 是可嵌入库的组合，不要求每个 crate 都成为独立进程
 
 完全显式 Headless 与本地 Client 状态分开。显式 `--db`、`--token-env` 和 `--config` 运行只使用该配置中的 `model`，不读取或创建 `CAYW_HOME` 下的工作区模型状态。
 
+### 可选服务降级
+
+可选服务包括 web_access、vision、content 配额、background、MCP 和 Pi。软上限先归一：网页默认搜索条数下调到最大值，内容总配额抬到不小于单条上限。
+
+构造失败或打开失败只禁用该服务，不阻止 Host、Runtime 或 Client 启动。每个禁用项记录名称和可见原因，通过 `runtime.health`、`client.health` 和 `cayw doctor` 显示，并在启动时向 stderr 输出一条警告。MCP 与 Pi 各自安装，一个失败不影响另一个；清理失败如实报告，不重试、不重放。
+
+真正非法的用户配置仍在 `HeadlessConfig::load` / `into_runtime_config` 明确拒绝。核心持久化、权限和预算错误仍然阻止启动。请求策略列出被禁用服务的操作时，打开工作区不失败；使用该操作返回 `service disabled: <reason>`。
+
 ## 身份、归属与生命周期
 
 | 身份 | 含义与生命周期 | 不可混用的标识 |

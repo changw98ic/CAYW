@@ -205,7 +205,6 @@ impl RuntimeConfig {
         if let Some(content) = &self.content {
             content.validate()?;
         }
-        background::validate(self.background.as_ref())?;
         if self.auto_externalize_threshold_bytes > 1024 * 1024 {
             return Err(RuntimeError::InvalidInput(
                 "auto_externalize_threshold_bytes must be at most 1 MiB".into(),
@@ -236,6 +235,38 @@ impl RuntimeConfig {
     }
 }
 
+/// One optional Runtime service that was disabled instead of stopping startup.
+/// The reason is user-facing and never contains credentials or file contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DisabledService {
+    pub name: String,
+    pub reason: String,
+}
+
+impl From<cayw_host::DisabledService> for DisabledService {
+    fn from(service: cayw_host::DisabledService) -> Self {
+        Self {
+            name: service.name.into(),
+            reason: service.reason,
+        }
+    }
+}
+
+/// Map a capability name to the optional service that owns it.
+pub(crate) fn service_for_capability(name: &str) -> Option<&'static str> {
+    if name.starts_with("web.") {
+        Some("web_access")
+    } else if name.starts_with("vision.") {
+        Some("vision")
+    } else if name.starts_with("bg.") {
+        Some("background")
+    } else if name.starts_with("mcp.") || name.starts_with("skills.") {
+        Some("mcp")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Health {
     pub status: &'static str,
@@ -245,6 +276,7 @@ pub struct Health {
     pub max_concurrent_runs: usize,
     pub provider: String,
     pub model: String,
+    pub disabled_services: Vec<DisabledService>,
 }
 
 struct ActiveRun {
@@ -266,6 +298,10 @@ pub(crate) struct Inner {
     background: Option<Arc<background::BackgroundRegistry>>,
     root: PathBuf,
     host_root: cayw_host::Host,
+    disabled_services: Vec<DisabledService>,
+    /// Operation IDs from a configured request policy whose owning service is
+    /// disabled. Opening succeeds; using one reports the reason.
+    disabled_operations: BTreeMap<String, String>,
     selection: Mutex<ConfiguredProvider>,
     config: RuntimeConfig,
     active: Mutex<BTreeMap<String, ActiveRun>>,
@@ -281,6 +317,11 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    pub(crate) fn disabled_operation_reason(&self, arguments: &serde_json::Value) -> Option<&str> {
+        let id = arguments.get("operation_id")?.as_str()?;
+        self.disabled_operations.get(id).map(String::as_str)
+    }
+
     pub(crate) fn budget_lock(&self, budget_session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = lock(&self.budget_locks);
         locks.retain(|_, weak| weak.strong_count() > 0);
@@ -312,6 +353,12 @@ impl Runtime {
         model: Model,
         config: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
+        let mut config = config;
+        // Normalize orderable optional limits before validation, binding and
+        // store construction so every layer sees the same values.
+        if let Some(content) = config.content.take() {
+            config.content = Some(content.normalized());
+        }
         config.validate()?;
         if model.provider.trim().is_empty() || model.id.trim().is_empty() {
             return Err(RuntimeError::InvalidInput(
@@ -378,23 +425,85 @@ impl Runtime {
         // Open ContentStore before Host so F02 can externalize filtered originals
         // into the same Device store Runtime already holds for content.*.
         let content = content::open(store_path.as_ref(), &root, config.content.as_ref())?;
-        let background = match &config.background {
+        let mut disabled_services = Vec::new();
+        let background = match config.background.take() {
             Some(cfg) => {
-                let host_cfg = bridge::effective_host_config(&config);
-                let runner = Arc::new(
-                    cayw_host::runner(&host_cfg)
-                        .map_err(|e| RuntimeError::Workspace(e.to_string()))?,
-                );
-                Some(Arc::new(background::BackgroundRegistry::open_with_runner(
-                    store_path.as_ref(),
-                    cfg,
-                    runner,
-                    coordination.clone(),
-                )?))
+                let opened = (|| -> Result<Arc<background::BackgroundRegistry>, RuntimeError> {
+                    let host_cfg = bridge::effective_host_config(&config);
+                    let runner = Arc::new(
+                        cayw_host::runner(&host_cfg)
+                            .map_err(|e| RuntimeError::Workspace(e.to_string()))?,
+                    );
+                    Ok(Arc::new(background::BackgroundRegistry::open_with_runner(
+                        store_path.as_ref(),
+                        &cfg,
+                        runner,
+                        coordination.clone(),
+                    )?))
+                })();
+                match opened {
+                    Ok(registry) => {
+                        config.background = Some(cfg);
+                        Some(registry)
+                    }
+                    Err(error) => {
+                        disabled_services.push(DisabledService {
+                            name: "background".into(),
+                            reason: error.to_string(),
+                        });
+                        None
+                    }
+                }
             }
             None => None,
         };
+        if config.content.is_none() && config.host.output_filter.take().is_some() {
+            disabled_services.push(DisabledService {
+                name: "output_filter".into(),
+                reason: "output_filter requires content".into(),
+            });
+        }
         let host_root = cells::catalog_host(&root, bridge::effective_host_config(&config))?;
+        disabled_services.extend(
+            host_root
+                .disabled_services()
+                .iter()
+                .cloned()
+                .map(DisabledService::from),
+        );
+        let mut disabled_operations = BTreeMap::new();
+        // Without a bridge or an explicit external Host there is no MCP or Pi
+        // catalog in the Host. Keep the policy usable and report the reason when
+        // one of its operations is used instead of failing the whole workspace.
+        let external_unavailable = config.bridge.is_none() && config.host.external.is_none();
+        if let Some(policy) = config.request_policy.as_mut() {
+            if policy.operations.is_empty() {
+                return Err(RuntimeError::InvalidInput(
+                    "request policy must select at least one operation".into(),
+                ));
+            }
+            policy.operations.retain(|operation| {
+                let reason = match service_for_capability(&operation.capability) {
+                    Some("mcp") if external_unavailable => {
+                        Some("MCP and Pi sources are not installed".to_string())
+                    }
+                    Some(service) => disabled_services
+                        .iter()
+                        .find(|service_status| service_status.name == service)
+                        .map(|service_status| service_status.reason.clone()),
+                    None => None,
+                };
+                match reason {
+                    Some(reason) => {
+                        disabled_operations.insert(operation.id.clone(), reason);
+                        false
+                    }
+                    None => true,
+                }
+            });
+            // Keep the policy even when every operation is disabled, so the
+            // request tools stay advertised and using one reports its reason.
+        }
         // RequestStore owns its authority fence and database as one unit. It
         // must not mistake the pre-existing Core database for a new authority.
         let requests = Arc::new(request_recovery::open_requests(
@@ -434,6 +543,8 @@ impl Runtime {
                 background,
                 root,
                 host_root,
+                disabled_services,
+                disabled_operations,
                 selection: Mutex::new(ConfiguredProvider { provider, model }),
                 active: Mutex::new(BTreeMap::new()),
                 budget_locks: Mutex::new(BTreeMap::new()),
@@ -487,6 +598,12 @@ impl Runtime {
         Ok(())
     }
 
+    /// Optional services that were disabled during open, with a user-safe
+    /// reason. An empty slice means every configured service is running.
+    pub fn disabled_services(&self) -> &[DisabledService] {
+        &self.inner.disabled_services
+    }
+
     pub fn health(&self) -> Result<Health, RuntimeError> {
         let (running, queued) = self.inner.queue.counts()?;
         let selection = lock(&self.inner.selection);
@@ -498,6 +615,7 @@ impl Runtime {
             max_concurrent_runs: self.inner.config.max_concurrent_runs,
             provider: selection.model.provider.clone(),
             model: selection.model.id.clone(),
+            disabled_services: self.inner.disabled_services.clone(),
         })
     }
     pub fn create(&self, label: Option<String>) -> Result<SessionView, RuntimeError> {

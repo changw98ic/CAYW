@@ -28,6 +28,7 @@ pub use cayw_device::{
     ProcessRunner, ProcessSpec, TerminationReason,
 };
 pub use process::runner;
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -496,6 +497,14 @@ impl cayw_vision::ImageSink for ContentVisionSink {
     }
 }
 
+/// One optional Host service that could not be constructed. The reason is safe
+/// to show to the user; it never contains credentials or file contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DisabledService {
+    pub name: &'static str,
+    pub reason: String,
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     /// Trusted opt-in to a cooperating, explicitly frozen fs.read view. Outside
@@ -627,9 +636,6 @@ impl HostConfig {
         if let Some(limits) = &self.workspace {
             limits.validate()?;
         }
-        if let Some(limits) = self.vision {
-            limits.validate()?;
-        }
         if let Some(program) = &self.git_program {
             process::validate_program(program)?;
         }
@@ -732,6 +738,7 @@ pub struct Host {
     web_access: Option<Arc<cayw_web_access::WebAccess>>,
     vision: Option<Arc<cayw_vision::VisionService>>,
     external: Option<Arc<dyn ExternalHost>>,
+    disabled_services: Arc<Vec<DisabledService>>,
 }
 impl Host {
     /// Opens one directory capability. File operations never reopen an ambient
@@ -754,20 +761,65 @@ impl Host {
         gate: Arc<dyn PermissionGate>,
         audit: Arc<dyn AuditSink>,
     ) -> Result<Self, CapabilityError> {
-        Self::from_root(
+        let mut host = Self::from_root(
             self.root.try_clone().map_err(io_error)?,
             gate,
             audit,
             (*self.config).clone(),
-        )
+        )?;
+        // The parent already recorded why an optional service is absent. Carry
+        // that reason into the task scope instead of silently dropping it.
+        host.disabled_services = self.disabled_services.clone();
+        Ok(host)
     }
     fn from_root(
         root: Dir,
         gate: Arc<dyn PermissionGate>,
         audit: Arc<dyn AuditSink>,
-        config: HostConfig,
+        mut config: HostConfig,
     ) -> Result<Self, CapabilityError> {
         config.validate()?;
+        // An optional service that cannot be constructed only disables its own
+        // tool group. Record a visible reason and keep the Host usable.
+        let mut disabled_services = Vec::new();
+        let web_access = match config.web_access.take() {
+            Some(options) => {
+                let options = options.normalized();
+                match options.build_with_sink(config.web_access_sink.clone()) {
+                    Ok(service) => {
+                        config.web_access = Some(options);
+                        Some(Arc::new(service))
+                    }
+                    Err(error) => {
+                        disabled_services.push(DisabledService {
+                            name: "web_access",
+                            reason: cayw_web_access::host_error_message(&error),
+                        });
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let vision = match config.vision.take() {
+            Some(limits) => match cayw_vision::VisionService::from_env(limits) {
+                Ok(mut service) => {
+                    if let Some(sink) = &config.vision_sink {
+                        service = service.with_sink(Arc::clone(sink));
+                    }
+                    config.vision = Some(limits);
+                    Some(Arc::new(service))
+                }
+                Err(error) => {
+                    disabled_services.push(DisabledService {
+                        name: "vision",
+                        reason: error.to_string(),
+                    });
+                    None
+                }
+            },
+            None => None,
+        };
         let mut catalog = BTreeMap::new();
         for (definition, executor) in catalog::definitions(&config) {
             let validator = ArgumentValidator::new(&definition.parameters)
@@ -794,23 +846,6 @@ impl Host {
             .transpose()?
             .map(Arc::new);
         let external = config.external.clone();
-        let web_access = match &config.web_access {
-            Some(opts) => Some(Arc::new(
-                opts.build_with_sink(config.web_access_sink.clone())
-                    .map_err(|e| failure(cayw_web_access::host_error_message(&e)))?,
-            )),
-            None => None,
-        };
-        let vision = match config.vision {
-            Some(limits) => {
-                let mut svc = cayw_vision::VisionService::from_env(limits)?;
-                if let Some(sink) = &config.vision_sink {
-                    svc = svc.with_sink(Arc::clone(sink));
-                }
-                Some(Arc::new(svc))
-            }
-            None => None,
-        };
         Ok(Self {
             root: Arc::new(root),
             gate,
@@ -825,7 +860,12 @@ impl Host {
             web_access,
             vision,
             external,
+            disabled_services: Arc::new(disabled_services),
         })
+    }
+    /// Optional services that construction disabled, with a user-safe reason.
+    pub fn disabled_services(&self) -> &[DisabledService] {
+        &self.disabled_services
     }
     /// Shared F04 bridge handle (same instance as editor/Trace when they clone it).
     pub fn codeintel_bridge(&self) -> Option<SymbolVersionBridge> {
@@ -921,6 +961,7 @@ impl Host {
             web_access: self.web_access.clone(),
             vision: self.vision.clone(),
             external: self.external.clone(),
+            disabled_services: self.disabled_services.clone(),
         })
     }
 

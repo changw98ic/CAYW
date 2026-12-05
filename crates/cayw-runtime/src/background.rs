@@ -1257,13 +1257,6 @@ impl BackgroundRegistry {
     }
 }
 
-pub(crate) fn validate(config: Option<&BackgroundConfig>) -> Result<(), RuntimeError> {
-    if let Some(config) = config {
-        config.validate()?;
-    }
-    Ok(())
-}
-
 pub(crate) fn definitions(
     config: Option<&BackgroundConfig>,
     profiles: &BTreeMap<String, Profile>,

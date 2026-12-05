@@ -311,6 +311,21 @@ impl HeadlessConfig {
         config
             .validate()
             .map_err(|_| invalid("has invalid runtime budgets"))?;
+        // A user-written file must not silently lose a service because of a
+        // hard-invalid value. Programmatic callers still degrade at Host
+        // construction; only orderable soft limits are normalized here.
+        if let Some(web) = &config.host.web_access {
+            web.limits
+                .clone()
+                .normalized()
+                .validate()
+                .map_err(|_| invalid("has invalid web_access limits"))?;
+        }
+        if let Some(vision) = config.host.vision {
+            vision
+                .validate()
+                .map_err(|_| invalid("has invalid vision limits"))?;
+        }
         // The catalog scope cannot authorize or execute. Host::new performs the
         // same profile/path validation used when opening the actual workspace.
         let mut catalog_config = config.host.clone();
@@ -320,9 +335,22 @@ impl HeadlessConfig {
         let host = crate::cells::catalog_host(Path::new("/"), catalog_config)
             .map_err(|_| invalid("has an invalid process profile or Host budget"))?;
         let definitions = crate::requests::operation_definitions_for_config(&config, &host);
+        let disabled_services = host.disabled_services();
+        let disabled = |capability: &str| {
+            let service = crate::service_for_capability(capability)?;
+            disabled_services
+                .iter()
+                .find(|disabled| disabled.name == service)
+                .map(|disabled| disabled.reason.clone())
+        };
         for permission in self.permissions {
             if !permission.arguments.is_object() {
                 return Err(invalid("permission arguments must be an object"));
+            }
+            // A permission for a service that could not start stays unused; it
+            // must not stop the workspace from opening.
+            if disabled(&permission.capability).is_some() {
+                continue;
             }
             let definition = definitions
                 .iter()
@@ -341,19 +369,32 @@ impl HeadlessConfig {
                 .limits
                 .validate()
                 .map_err(|_| invalid("has invalid request limits"))?;
-            let identity = cayw_requests::HostIdentity::from_host(
-                &host,
-                &config.host,
-                &requests.permission_policy_id,
-            )
-            .map_err(|_| invalid("has an invalid request policy identity"))?;
-            let catalog =
-                cayw_requests::OperationCatalog::bind(identity, &definitions, requests.operations)
-                    .map_err(|_| invalid("request operations do not match the configured Host"))?;
+            if requests.operations.is_empty() {
+                return Err(invalid("request policy must select at least one operation"));
+            }
+            // Request operations for a disabled service are dropped from the
+            // binding. Opening succeeds; the full list is carried so Runtime
+            // can report the reason when the operation is used.
+            let all_operations = requests.operations.clone();
+            let mut operations = requests.operations;
+            operations.retain(|operation| disabled(&operation.capability).is_none());
             config.request_limits = requests.limits;
+            if !operations.is_empty() {
+                let identity = cayw_requests::HostIdentity::from_host(
+                    &host,
+                    &config.host,
+                    &requests.permission_policy_id,
+                )
+                .map_err(|_| invalid("has an invalid request policy identity"))?;
+                let _catalog =
+                    cayw_requests::OperationCatalog::bind(identity, &definitions, operations)
+                        .map_err(|_| {
+                            invalid("request operations do not match the configured Host")
+                        })?;
+            }
             config.request_policy = Some(crate::RequestPolicy {
                 permission_policy_id: requests.permission_policy_id,
-                operations: catalog.operations(),
+                operations: all_operations,
             });
         }
         Ok(config)

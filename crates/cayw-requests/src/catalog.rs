@@ -164,6 +164,19 @@ pub struct OperationCatalog {
     pub(crate) snapshot: CatalogSnapshot,
 }
 impl OperationCatalog {
+    /// A policy whose every selected operation belongs to a disabled service.
+    /// Request tools stay advertised so the Runtime can report the disabled
+    /// reason when one of those operations is used; no operation is protected.
+    /// Callers that accept a user-written policy must still use [`Self::bind`],
+    /// which rejects an empty selection.
+    pub fn empty(host: HostIdentity) -> Self {
+        Self {
+            snapshot: CatalogSnapshot {
+                host,
+                operations: Vec::new(),
+            },
+        }
+    }
     pub fn bind(
         host: HostIdentity,
         definitions: &[ToolDefinition],

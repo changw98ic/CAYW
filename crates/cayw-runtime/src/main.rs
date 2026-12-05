@@ -32,6 +32,7 @@ pub(crate) struct WorkspaceHost {
     resources: tokio::sync::Mutex<Option<cli_workspaces::WorkspaceResources>>,
     model_available: bool,
     model_setup_hint: String,
+    disabled_services: Vec<cayw_runtime::DisabledService>,
 }
 
 impl WorkspaceHost {
@@ -42,6 +43,7 @@ impl WorkspaceHost {
         resources: cli_workspaces::WorkspaceResources,
         model_available: bool,
         model_setup_hint: String,
+        optional_services: cli_workspaces::OptionalServicesReport,
     ) -> Self {
         Self {
             runtime,
@@ -50,6 +52,7 @@ impl WorkspaceHost {
             resources: tokio::sync::Mutex::new(Some(resources)),
             model_available,
             model_setup_hint,
+            disabled_services: optional_services.disabled_services(),
         }
     }
 
@@ -131,8 +134,28 @@ impl WorkspaceHost {
                 "request_timeout_ms".to_string(),
                 json!(self.request_timeout_ms),
             );
+            let mut disabled = map
+                .get("disabled_services")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for service in &self.disabled_services {
+                disabled.push(json!(service));
+            }
+            map.insert("disabled_services".into(), Value::Array(disabled));
         }
         Ok(response)
+    }
+}
+
+/// Print one startup warning per disabled optional service. Health and doctor
+/// carry the same reasons for later inspection.
+pub(crate) fn warn_disabled_services(services: &[cayw_runtime::DisabledService]) {
+    for service in services {
+        eprintln!(
+            "warning: optional service disabled: {}: {}",
+            service.name, service.reason
+        );
     }
 }
 
@@ -623,11 +646,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         &mut config,
     )
     .await?;
-    let mcp_installed = optional_services.mcp_installed;
-    let mcp_skipped = optional_services.mcp_skipped;
-    let pi_installed = optional_services.pi_installed;
-
-    let configuration = json!({
+    let web_access_configured = config.host.web_access.is_some();
+    let vision_configured = config.host.vision.is_some();
+    let mut configuration = json!({
         "max_total_tokens":config.max_total_tokens,
         "max_turns":config.max_turns,
         "max_run_time_ms":config.max_run_time.as_millis(),
@@ -638,13 +659,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
         "profiles":config.host.profiles.keys().collect::<Vec<_>>(),
         "profile_io":"pipes",
         "exact_permission_count":config.permissions.len(),
-        "mcp_installed":mcp_installed,
-        "mcp_skipped":mcp_skipped,
-        "web_access_enabled":config.host.web_access.is_some(),
-        "vision_enabled":config.host.vision.is_some(),
+        "mcp_installed":optional_services.mcp_installed,
+        "mcp_skipped":optional_services.mcp_skipped,
+        "web_access_enabled":web_access_configured,
+        "vision_enabled":vision_configured,
         "pi_compat_enabled":pi_compat_enabled,
-        "pi_installed":pi_installed,
+        "pi_installed":optional_services.pi_installed,
+        "mcp_error":optional_services.mcp_error,
+        "pi_error":optional_services.pi_error,
+        "cleanup_error":optional_services.cleanup_error,
+        "disabled_services":optional_services.disabled_services(),
     });
+
     let request_timeout = match config
         .max_run_time
         .checked_add(std::time::Duration::from_secs(60))
@@ -713,6 +739,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 .await;
         }
     };
+    let mut disabled_services = runtime.disabled_services().to_vec();
+    disabled_services.extend(optional_services.disabled_services());
+    warn_disabled_services(&disabled_services);
+    let disabled = |name: &str| disabled_services.iter().any(|service| service.name == name);
+    configuration["web_access_enabled"] = json!(web_access_configured && !disabled("web_access"));
+    configuration["vision_enabled"] = json!(vision_configured && !disabled("vision"));
+    configuration["disabled_services"] = json!(disabled_services);
     #[cfg(feature = "plugins")]
     if let Some(settings) = settings.as_ref()
         && let Err(error) = settings.plugins.restore(&settings.paths, &runtime).await
@@ -761,6 +794,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         workspace_resources,
         model_available,
         setup_hint,
+        optional_services,
     ));
     let client_role_plugins = if discoverable {
         match cli_client_plugins::ClientPlugins::new(
