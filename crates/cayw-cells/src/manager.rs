@@ -233,7 +233,12 @@ impl CellManager {
                 .expect("manager lock poisoned")
                 .insert(run.id(), run.clone());
             if let Err(error) = self.backend.created(&run.execution) {
-                run.hook_failed(&error);
+                match &error {
+                    CellError::Journal(_) | CellError::Frozen => run.hook_failed(&error),
+                    // A refused creation never reached the backend's execution
+                    // terminal, so it is a known stop, not an unknown outcome.
+                    _ => run.finish_uncreated(&error),
+                }
                 run.live.store(false, Ordering::Release);
                 return Err(error);
             }
@@ -855,6 +860,14 @@ impl Run {
         });
     }
     fn finish(&self, error: Option<String>, completed: bool) {
+        self.finish_inner(error, completed, true);
+    }
+    /// The backend refused the cell before it began. Record the known refusal
+    /// without asking the backend to finish an execution it never created.
+    fn finish_uncreated(&self, error: &CellError) {
+        self.finish_inner(Some(bounded_error(&error.to_string())), false, false);
+    }
+    fn finish_inner(&self, error: Option<String>, completed: bool, notify_backend: bool) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -898,7 +911,7 @@ impl Run {
             let mut record = self.record.lock().expect("cell lock poisoned");
             record.status = CellStatus::OutcomeUnknown;
             record.error = Some("Durable journal unavailable; execution stopped".into());
-        } else {
+        } else if notify_backend {
             let terminal = {
                 let record = self.record.lock().expect("cell lock poisoned");
                 CellTerminal {

@@ -280,7 +280,7 @@ impl Journal {
             context.inner.changed.notify_waiters();
             Ok(())
         })();
-        result.map_err(|error: RuntimeError| context.persistence_failed(error))
+        result.map_err(|error: RuntimeError| context.record_error(error))
     }
 }
 #[async_trait]

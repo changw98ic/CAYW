@@ -117,7 +117,7 @@ pub struct ExecutionWaitRecord {
     pub arguments: Value,
 }
 
-/// Sequence starts at zero and increases contiguously within one execution.
+/// The sequence is unique within one execution. It may contain gaps.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityCallKey {

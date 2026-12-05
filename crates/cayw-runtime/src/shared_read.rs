@@ -137,16 +137,18 @@ pub(crate) async fn call(
             dependencies: candidate.dependencies.clone(),
             result_sha256: cayw_cells::HostResult::value_hash(value.value()),
         };
+        // A read has no external side effect. Its own serialization and size
+        // checks are known refusals, never an uncertain durable write.
         let data = serde_json::to_value(evidence)
-            .map_err(|error| scope.context.persistence_failed(error))?;
+            .map_err(|error| CapabilityError::new(error.to_string()))?;
         if serde_json::to_vec(&data)
-            .map_err(|error| scope.context.persistence_failed(error))?
+            .map_err(|error| CapabilityError::new(error.to_string()))?
             .len()
             > cayw_core::MAX_METADATA_BYTES
         {
-            return Err(scope
-                .context
-                .persistence_failed("shared read evidence exceeds canonical metadata limit"));
+            return Err(CapabilityError::new(
+                "shared read evidence exceeds canonical metadata limit",
+            ));
         }
         scope.context.host_event("runtime_shared_read", data)?;
     }

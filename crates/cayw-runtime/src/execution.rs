@@ -126,6 +126,16 @@ impl RunContext {
         self.cancel.cancel();
         CapabilityError::unknown(format!("durable capability recording failed: {error}"))
     }
+    /// A pre-effect write or check keeps its ordinary error unless the durable
+    /// store itself is doubtful. Validation, limits and serialization cannot
+    /// claim that an external effect may have happened.
+    pub(crate) fn record_error(&self, error: RuntimeError) -> CapabilityError {
+        if durable_failure(&error) {
+            self.persistence_failed(error)
+        } else {
+            capability_error(error)
+        }
+    }
     /// Model accounting uncertainty cannot assert or clear tool side effects.
     pub(crate) fn model_recording_failed(&self) {
         let reason =
@@ -152,10 +162,23 @@ impl RunContext {
         self.inner
             .store
             .append_host_event(&self.lease, kind, data)
-            .map_err(|e| self.persistence_failed(e))?;
+            .map_err(|error| self.record_error(error.into()))?;
         self.inner.changed.notify_waiters();
         Ok(())
     }
+}
+/// True only when a write may have committed without a durable receipt. Every
+/// other error is a known refusal that must not freeze the session.
+pub(crate) fn durable_failure(error: &RuntimeError) -> bool {
+    matches!(
+        error,
+        RuntimeError::Journal(_)
+            | RuntimeError::Core(
+                cayw_core::CoreError::Database(_)
+                    | cayw_core::CoreError::StorePoisoned
+                    | cayw_core::CoreError::CorruptStore(_)
+            )
+    )
 }
 pub(crate) fn capability_error(error: RuntimeError) -> CapabilityError {
     match error {
@@ -178,22 +201,9 @@ impl cayw_host::PermissionGate for Gate {
         cancel: CancellationToken,
     ) -> Result<(), CapabilityError> {
         self.scope.request.check(&self.scope.context)?;
-        self.check(name, args, cancel).await.map_err(|error| {
-            if matches!(
-                error,
-                RuntimeError::Journal(_)
-                    | RuntimeError::Json(_)
-                    | RuntimeError::Core(
-                        cayw_core::CoreError::Database(_)
-                            | cayw_core::CoreError::StorePoisoned
-                            | cayw_core::CoreError::CorruptStore(_)
-                    )
-            ) {
-                self.scope.context.persistence_failed(error)
-            } else {
-                capability_error(error)
-            }
-        })?;
+        self.check(name, args, cancel)
+            .await
+            .map_err(|error| self.scope.context.record_error(error))?;
         self.scope.request.check(&self.scope.context)
     }
 }
@@ -1218,6 +1228,45 @@ pub(crate) fn capabilities(inner: &Arc<Inner>) -> Result<Vec<ToolDefinition>, Ru
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    fn sqlite(code: rusqlite::ErrorCode) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code,
+                extended_code: 0,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn durable_failure_only_marks_doubtful_writes() {
+        for error in [
+            RuntimeError::InvalidInput("bad name".into()),
+            RuntimeError::StaleApproval,
+            RuntimeError::Core(cayw_core::CoreError::StaleLease),
+            RuntimeError::Core(cayw_core::CoreError::CounterExhausted),
+            RuntimeError::Core(cayw_core::CoreError::InvalidInput("too large".into())),
+            RuntimeError::Json(serde_json::from_str::<Value>("{").unwrap_err()),
+            RuntimeError::Worker("known".into()),
+            RuntimeError::Busy,
+            RuntimeError::Budget("capability count"),
+            RuntimeError::Cancelled,
+            RuntimeError::NeedsReconciliation,
+        ] {
+            assert!(!durable_failure(&error), "{error:?}");
+        }
+        for error in [
+            RuntimeError::Journal(sqlite(rusqlite::ErrorCode::DatabaseBusy)),
+            RuntimeError::Core(cayw_core::CoreError::Database(sqlite(
+                rusqlite::ErrorCode::DatabaseBusy,
+            ))),
+            RuntimeError::Core(cayw_core::CoreError::StorePoisoned),
+            RuntimeError::Core(cayw_core::CoreError::CorruptStore("fixture".into())),
+        ] {
+            assert!(durable_failure(&error), "{error:?}");
+        }
+    }
 
     // Break caught: overdue checks run again before a response that becomes ready
     // during the next normal checking interval. Only virtual time is advanced.

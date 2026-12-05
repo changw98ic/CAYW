@@ -279,15 +279,8 @@ impl SessionStore {
                 return Err(invalid("Capability count limit exceeded"));
             }
             let execution = session.verify_execution(lease, &input.key.execution_id)?;
-            let next = session
-                .capabilities
-                .iter()
-                .filter(|c| c.key.execution_id == input.key.execution_id)
-                .count() as u64;
-            if input.key.sequence != next {
-                return Err(invalid(
-                    "Capability sequence must be unique and contiguous from zero",
-                ));
+            if session.capabilities.iter().any(|c| c.key == input.key) {
+                return Err(invalid("Capability sequence must be unique"));
             }
             let call = CapabilityCallRecord {
                 key: input.key,

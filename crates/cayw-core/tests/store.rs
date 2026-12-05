@@ -950,3 +950,96 @@ fn duplicate_messages_and_unpaired_results_leave_no_partial_log_entries() {
     );
     assert_eq!(store.snapshot(&id).unwrap(), before);
 }
+
+fn begin_cell(store: &SessionStore, lease: &cayw_core::AttemptLease, id: &str) {
+    let parent = ToolCall::new(id, "execute_code", json!({"script":"return 1"}));
+    message(
+        store,
+        lease,
+        Message::Assistant(assistant(vec![parent.clone()])),
+    );
+    store
+        .append_agent_event(
+            lease,
+            &AgentEvent::ToolExecutionStart {
+                call: parent.clone(),
+            },
+        )
+        .unwrap();
+    store.mark_tool_started(lease, &parent.id).unwrap();
+    store
+        .begin_execution(
+            lease,
+            ExecutionInput {
+                execution_id: "cell".into(),
+                parent_call_id: parent.id.clone(),
+                task_id: "task".into(),
+                source_hash: "hash".into(),
+            },
+        )
+        .unwrap();
+    end_call(store, lease, &parent, "cell is still running");
+}
+
+#[test]
+fn plan_rejects_invalid_input_without_an_event() {
+    let database = Database::new();
+    let store = database.open();
+    let id = store.create_session("plan bounds").unwrap().id;
+    let lease = store.begin_attempt(&id, "worker").unwrap();
+    start(&store, &lease);
+    begin_cell(&store, &lease, "code-bounds");
+    let before = store.snapshot(&id).unwrap();
+    let input = CapabilityInput {
+        key: CapabilityCallKey {
+            execution_id: "cell".into(),
+            sequence: 0,
+        },
+        name: "fs.write".into(),
+        arguments: json!({"path": "x".repeat(cayw_core::MAX_METADATA_BYTES + 1)}),
+    };
+    assert!(matches!(
+        store.plan_capability(&lease, input),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let after = store.snapshot(&id).unwrap();
+    assert_eq!(after.cursor, before.cursor);
+    assert!(after.unresolved_capabilities.is_empty());
+    assert!(
+        !store
+            .events(&id, before.cursor, 100)
+            .unwrap()
+            .iter()
+            .any(|record| matches!(record.event, CoreEvent::CapabilityPlanned { .. }))
+    );
+}
+
+#[test]
+fn plan_accepts_unique_non_contiguous_sequences() {
+    let database = Database::new();
+    let store = database.open();
+    let id = store.create_session("plan sequence").unwrap().id;
+    let lease = store.begin_attempt(&id, "worker").unwrap();
+    start(&store, &lease);
+    begin_cell(&store, &lease, "code-sequence");
+    let plan = |sequence: u64| CapabilityInput {
+        key: CapabilityCallKey {
+            execution_id: "cell".into(),
+            sequence,
+        },
+        name: "fs.write".into(),
+        arguments: json!({"path":"a.txt"}),
+    };
+    for sequence in [0, 2, 1] {
+        store.plan_capability(&lease, plan(sequence)).unwrap();
+    }
+    let duplicate = store.plan_capability(&lease, plan(0));
+    assert!(
+        matches!(duplicate, Err(CoreError::InvalidEvent(_))),
+        "{duplicate:?}"
+    );
+    assert!(matches!(
+        store.plan_capability(&lease, plan(2)),
+        Err(CoreError::InvalidEvent(_))
+    ));
+}

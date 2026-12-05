@@ -942,12 +942,6 @@ fn capability_sequence_and_execution_boundary_are_durable() {
     assert!(
         fixture
             .store
-            .plan_capability(&fixture.lease, capability(key(1)))
-            .is_err()
-    );
-    assert!(
-        fixture
-            .store
             .request_approval(&fixture.lease, approval(key(0)))
             .is_err()
     );
@@ -1017,8 +1011,9 @@ fn capability_sequence_and_execution_boundary_are_durable() {
     assert!(
         fixture
             .store
-            .plan_capability(&fixture.lease, capability(key(3)))
-            .is_err()
+            .plan_capability(&fixture.lease, capability(key(0)))
+            .is_err(),
+        "a capability sequence must remain unique within its execution"
     );
     assert!(
         fixture

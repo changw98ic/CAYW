@@ -2324,9 +2324,7 @@ impl Provider for AccountedProvider {
             let mut activity = match crate::scheduler::Activity::model(&context, &cancel).await {
                 Ok(activity) => activity,
                 Err(error) => {
-                    if !matches!(error, RuntimeError::Cancelled | RuntimeError::Budget(_)) {
-                        context.persistence_failed(error);
-                    }
+                    let _ = context.record_error(error);
                     yield error_message(&partial, "model request has no scheduler admission");
                     return;
                 }
@@ -2421,7 +2419,7 @@ impl Provider for AccountedProvider {
                     }
                     drop(upstream);
                     if let Err(error) = activity.finish() {
-                        context.persistence_failed(error);
+                        let _ = context.record_error(error);
                         yield error_message(&partial,"model completion could not update scheduler activity");
                         return;
                     }

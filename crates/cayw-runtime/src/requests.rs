@@ -1,7 +1,7 @@
 //! Task request authority shares the original Host and immutable call origins.
 use crate::{Inner, Runtime, RuntimeError, TaskRecord, TaskState, execution::RunContext};
 use cayw_ai::{CancellationToken, ToolDefinition};
-use cayw_codemode::{CapabilityError, CapabilityHost};
+use cayw_codemode::{CapabilityError, CapabilityHost, CapabilityStop};
 use cayw_requests::{
     AuthorizationReceipt, EvaluationTicket, HostActor, HostIdentity, OperationCatalog,
     OperationScope, RequestEvent, RequestRecord, RequestTools, TaskIdentity, TaskOutcome,
@@ -69,8 +69,10 @@ fn request_error(context: &RunContext, error: cayw_requests::RequestError) -> Ca
         | RequestError::Stale
         | RequestError::NotFound
         | RequestError::Denied(_)
-        | RequestError::Budget
         | RequestError::PolicyMismatch => CapabilityError::new(error.to_string()),
+        // A budget refusal is a predictable stop, not an uncertain write.
+        RequestError::Budget => CapabilityError::stopped(CapabilityStop::Budget, error.to_string()),
+        // Clock, authority and storage failures may follow a doubtful commit.
         _ => context.persistence_failed(error),
     }
 }

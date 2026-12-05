@@ -100,7 +100,9 @@ impl Completion {
                 ));
             }
             let delivery = delivered.get(&record.cell_id);
-            if !record.status.is_terminal() || delivery.is_none_or(|page| page.vm_alive) {
+            // A terminal cell with no page to deliver (for example a known
+            // creation refusal) has nothing left to wait for.
+            if !record.status.is_terminal() || delivery.is_some_and(|page| page.vm_alive) {
                 return Err(RuntimeError::Worker("cell still requires wait".into()));
             }
             if record.status == CellStatus::OutcomeUnknown {

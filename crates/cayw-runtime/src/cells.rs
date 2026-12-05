@@ -136,10 +136,9 @@ impl CallScope {
                 .inner
                 .process_journal
                 .starting(&self.context.task.id, &self.context.lease)
-                .map_err(|error| self.context.persistence_failed(error))?;
+                .map_err(|error| self.context.record_error(error))?;
         }
-        let proof = serde_json::to_value(&authorization.proof)
-            .map_err(|error| self.context.persistence_failed(error))?;
+        let proof = serde_json::to_value(&authorization.proof).map_err(known)?;
         if let Some(evidence) = self.request.evidence() {
             self.context.host_event(
                 "task_request_admitted",
@@ -156,7 +155,7 @@ impl CallScope {
             .inner
             .store
             .start_capability(&self.context.lease, &self.key, proof)
-            .map_err(|error| self.context.persistence_failed(error))?;
+            .map_err(|error| self.context.record_error(error.into()))?;
         state.started = true;
         #[cfg(feature = "fault-injection")]
         cayw_ai::faults::hit("core.start.committed", self.fault_origin.clone());
@@ -267,6 +266,16 @@ pub(crate) fn bounded(message: &str) -> String {
 fn known(error: impl std::fmt::Display) -> CapabilityError {
     CapabilityError::new(error.to_string())
 }
+/// A failed pre-effect cell write keeps its ordinary error. Only a doubtful
+/// durable write retains the unknown/Journal cell state.
+fn record_cell_error(context: &RunContext, error: RuntimeError) -> CellError {
+    let error = context.record_error(error);
+    if error.outcome_unknown {
+        CellError::Journal(error.message)
+    } else {
+        CellError::Invalid(error.message)
+    }
+}
 struct Pending(Arc<CallScope>);
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -290,17 +299,17 @@ impl cayw_host::AuditSink for CallScope {
         result: &Result<Value, CapabilityError>,
     ) -> Result<(), CapabilityError> {
         if id != self.audit_id() {
-            return Err(self
-                .context
-                .persistence_failed("capability terminal has a different audit identifier"));
+            return Err(CapabilityError::new(
+                "capability terminal has a different audit identifier",
+            ));
         }
         self.settle(result)
     }
     fn dropped(&self, id: &str) -> Result<(), CapabilityError> {
         if id != self.audit_id() {
-            return Err(self
-                .context
-                .persistence_failed("dropped capability has a different audit identifier"));
+            return Err(CapabilityError::new(
+                "dropped capability has a different audit identifier",
+            ));
         }
         self.dropped()
     }
@@ -459,15 +468,11 @@ impl CellBackend for Backend {
                     source_hash: execution.source_hash.clone(),
                 },
             )
-            .map_err(|error| {
-                CellError::Journal(self.context.persistence_failed(error).to_string())
-            })?;
+            .map_err(|error| record_cell_error(&self.context, error.into()))?;
         self.context
             .activity
             .cell_created(&self.context, &execution.cell_id)
-            .map_err(|error| {
-                CellError::Journal(self.context.persistence_failed(error).to_string())
-            })?;
+            .map_err(|error| record_cell_error(&self.context, error))?;
         self.context.inner.changed.notify_waiters();
         Ok(())
     }
@@ -516,7 +521,7 @@ impl CellBackend for Backend {
                     arguments: arguments.clone(),
                 },
             )
-            .map_err(|error| self.context.persistence_failed(error))?;
+            .map_err(|error| self.context.record_error(error.into()))?;
         #[cfg(feature = "fault-injection")]
         {
             let mut committed = fault_origin.clone();
@@ -678,18 +683,22 @@ impl CellBackend for Backend {
             return Ok(());
         }
         self.verify(execution)?;
-        self.context
-            .host_event(
-                "trace_node",
-                json!({
-                    "execution_id":execution.cell_id,
-                    "parent_call_id":execution.parent_call_id,
-                    "source_hash":execution.source_hash,
-                    "task_id":self.context.task.id,
-                    "entry":entry,
-                }),
-            )
-            .map_err(|error| CellError::Journal(error.to_string()))
+        // A trace is optional observation. Its own validation or metadata
+        // refusal must not freeze the cell that produced it.
+        match self.context.host_event(
+            "trace_node",
+            json!({
+                "execution_id":execution.cell_id,
+                "parent_call_id":execution.parent_call_id,
+                "source_hash":execution.source_hash,
+                "task_id":self.context.task.id,
+                "entry":entry,
+            }),
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) if error.outcome_unknown => Err(CellError::Journal(error.message)),
+            Err(_) => Ok(()),
+        }
     }
     fn finished(
         &self,
@@ -750,12 +759,21 @@ impl CellBackend for Backend {
                 "terminal": terminal,
             }),
         );
-        self.context
+        if let Err(error) = self
+            .context
             .activity
             .cell_finished(&self.context, &execution.cell_id)
-            .map_err(|error| {
-                CellError::Journal(self.context.persistence_failed(error).to_string())
-            })?;
+        {
+            // The cell terminal above is already durable. Scheduler bookkeeping
+            // is a lifecycle obligation: retain the task slot for explicit
+            // recovery without relabelling this known result as unknown.
+            let _ = self
+                .context
+                .inner
+                .queue
+                .block(&self.context.task, &error.to_string());
+            return Ok(());
+        }
         if let Some(stop) = terminal
             .stop
             .filter(|stop| *stop != cayw_codemode::CapabilityStop::Exited)

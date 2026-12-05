@@ -374,9 +374,9 @@ async fn park_storage_failure_at_approval_wait_fails_closed() {
         "a scheduler bookkeeping failure must not label a tool outcome unknown"
     );
     assert_eq!(h.rt.get(&h.session).unwrap().state, SessionState::Idle);
-    // Observed contract: the failed park is retained as a conservative
-    // lifecycle obligation. It is not an effect unknown (started is empty), and
-    // the task keeps its slot until an explicit recovery.
+    // The failed park is retained as a known lifecycle obligation. It is not an
+    // effect unknown (started is empty), and the task keeps its slot until an
+    // explicit recovery.
     assert_eq!(task.state, TaskState::Draining);
     assert!(
         task.holds_slot,
@@ -386,11 +386,11 @@ async fn park_storage_failure_at_approval_wait_fails_closed() {
         matches!(
             result,
             Err(cayw_runtime::RuntimeError::RecoveryRequired {
-                outcome_unknown: true,
+                outcome_unknown: false,
                 ..
             })
         ),
-        "the conservative lifecycle obligation is reported: {result:?}"
+        "the lifecycle obligation is known, not an uncertain effect: {result:?}"
     );
     // Recovery clears the obligation and the slot without replaying anything.
     db.execute_batch("DROP TRIGGER fail_wait_park;").unwrap();
@@ -490,30 +490,33 @@ async fn park_storage_failure_after_a_cell_finishes_keeps_the_slot() {
         "no capability may cross its execution boundary"
     );
     assert!(!h.workspace.join("a.txt").exists());
-    // Current contract: B really completed and its terminal is durable, but the
-    // failed park retains a lifecycle obligation and re-labels B's successful
-    // tool result as an unknown outcome.
+    // B really completed and its terminal stays durable. The failed park retains
+    // a known lifecycle obligation; it must not re-label B's successful tool
+    // result as an unknown outcome.
     assert_eq!(b_execution.state, cayw_core::ExecutionState::Completed);
     assert_eq!(task.state, TaskState::Draining);
     assert!(
         task.holds_slot,
         "the failed park must keep the slot: {task:?}"
     );
-    assert_eq!(view.state, SessionState::NeedsReconciliation);
-    assert_eq!(
-        unknown_tool_results(&h.rt, &h.session),
-        vec!["wait-b".to_string()],
-        "the completed cell's tool result is currently re-labelled unknown"
+    assert_ne!(
+        view.state,
+        SessionState::NeedsReconciliation,
+        "a scheduler bookkeeping failure must not freeze the session"
+    );
+    assert!(
+        unknown_tool_results(&h.rt, &h.session).is_empty(),
+        "the completed cell's tool result stays known"
     );
     assert!(
         matches!(
             result,
             Err(cayw_runtime::RuntimeError::RecoveryRequired {
-                outcome_unknown: true,
+                outcome_unknown: false,
                 ..
             })
         ),
-        "the conservative lifecycle obligation is reported: {result:?}"
+        "the lifecycle obligation is known, not an uncertain effect: {result:?}"
     );
     db.execute_batch("DROP TRIGGER fail_finished_park;")
         .unwrap();
@@ -527,9 +530,8 @@ async fn park_storage_failure_after_a_cell_finishes_keeps_the_slot() {
         h.rt.health().unwrap().running,
         started_events(&h.rt, &h.session)
     );
-    // Recovery releases the slot, but the session keeps the reconciliation
-    // requirement created by the unknown tool result.
-    assert_eq!(recovered.state, SessionState::NeedsReconciliation);
+    // Recovery releases the slot without inventing an unknown effect.
+    assert_eq!(recovered.state, SessionState::Idle);
     assert_eq!(task.state, TaskState::Interrupted);
     assert!(!task.holds_slot);
     assert_eq!(h.rt.health().unwrap().running, 0);

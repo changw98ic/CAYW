@@ -590,7 +590,7 @@ impl ChildService {
                 .inner
                 .store
                 .create_session(label.clone())
-                .map_err(|error| context.persistence_failed(error))?;
+                .map_err(|error| context.record_error(error.into()))?;
             let lease = context
                 .inner
                 .queue
@@ -621,7 +621,7 @@ impl ChildService {
             identity.clone(),
         ) {
             abort_started_child(&context.inner, &lease, "parent identity record failed");
-            return Err(context.persistence_failed(error));
+            return Err(context.record_error(error.into()));
         }
         context.inner.changed.notify_waiters();
         if let Err(error) = context.inner.store.append_control_event(
@@ -633,7 +633,7 @@ impl ChildService {
             identity,
         ) {
             abort_started_child(&context.inner, &lease, "child identity record failed");
-            return Err(context.persistence_failed(error));
+            return Err(context.record_error(error.into()));
         }
         context.inner.changed.notify_waiters();
 
@@ -870,7 +870,7 @@ impl ChildService {
             // The joined worker and its live slot stay owned by the scope; a
             // later drain sees `Joined` and retries this evidence write.
             drop(joined);
-            return Err(context.persistence_failed(error));
+            return Err(context.record_error(error.into()));
         }
         joined.confirmed = true;
         drop(joined);
