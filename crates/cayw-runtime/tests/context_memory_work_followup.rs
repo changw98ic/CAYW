@@ -3592,12 +3592,47 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
             json!({"session_id": main_session}),
         )
         .await;
-        let status_notice_completed = main_tasks.as_array().unwrap().iter().any(|task| {
-            task["state"] == "completed"
-                && task["dispatch_key"]
+        // The worker's terminal status reaches the main session in one of two
+        // documented ways: it steers the main run when that run can still take it,
+        // or it becomes a `status-notice:` task when the session is free. Either
+        // way the notice must be in the main history exactly once, and any notice
+        // task must have completed.
+        let notice_tasks: Vec<&Value> = main_tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|task| {
+                task["dispatch_key"]
                     .as_str()
                     .is_some_and(|key| key.starts_with("status-notice:"))
-        });
+            })
+            .collect();
+        let main_view = ws_call(
+            &client1,
+            &main_ws_id,
+            "session.get",
+            json!({"session_id": main_session}),
+        )
+        .await;
+        let notice_messages = main_view["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["role"] == "user" && {
+                    let text = m.to_string();
+                    text.contains("Task status updated.")
+                        && text.contains("work_id: work-fullchain-alpha")
+                }
+            })
+            .count();
+        assert!(
+            notice_messages <= 1,
+            "status notice was said more than once: main_tasks={main_tasks}, main={main_view}"
+        );
+        let status_notice_completed = notice_messages == 1
+            && notice_tasks.len() <= 1
+            && notice_tasks.iter().all(|task| task["state"] == "completed");
         if !work_arr.is_empty()
             && alpha_done
             && alpha_msg_done
@@ -3610,7 +3645,7 @@ return {{work_id = w.work_id, alpha_session = created_session.id, task_id = disp
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for cross-workspace worker, status notice, and stated memory: works={works}, main_tasks={main_tasks}, mem={mem_status}, alpha_sessions={alpha_sessions}"
+            "timed out waiting for cross-workspace worker, status notice, and stated memory: works={works}, main_tasks={main_tasks}, notice_messages={notice_messages}, mem={mem_status}, alpha_sessions={alpha_sessions}"
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }

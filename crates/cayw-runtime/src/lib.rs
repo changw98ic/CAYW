@@ -399,6 +399,13 @@ pub(crate) struct Inner {
     /// Status reports that could not be steered or started because their owning
     /// main session was busy. Only that session's next turn says them.
     pending_status_reports: Mutex<Vec<work_router::PendingStatusReport>>,
+    /// Session notices (without a status report) that were steered into a run
+    /// which ended before consuming them. Delivered after that session is free.
+    pending_session_notices: Mutex<Vec<(String, work_router::WorkSessionNotice)>>,
+    /// Notices offered to a live run through `try_steer`. The run's closer
+    /// matches them against the unconsumed steering it gets back.
+    steered_notices: Mutex<Vec<execution::SteeredNotice>>,
+    next_steered_notice: std::sync::atomic::AtomicU64,
     /// Wakes the due-check loop when a check time is written or a session
     /// becomes free. The wait itself is the WorkItem's `next_check_at`.
     due_checks: Arc<Notify>,
@@ -783,6 +790,9 @@ impl Runtime {
                 work_router: Mutex::new(None),
                 work_owner: Mutex::new(None),
                 pending_status_reports: Mutex::new(Vec::new()),
+                pending_session_notices: Mutex::new(Vec::new()),
+                steered_notices: Mutex::new(Vec::new()),
+                next_steered_notice: std::sync::atomic::AtomicU64::new(0),
                 due_checks: Arc::new(Notify::new()),
                 due_loop_started: AtomicBool::new(false),
                 due_report_error: Mutex::new(None),
@@ -1138,22 +1148,28 @@ impl Runtime {
             pause_version: item.pause_version,
             stop_version: item.stop_version,
         };
-        match self.deliver_session_notice(&notice) {
+        match self.deliver_notice(&notice, Some(&report)) {
             Ok(reply) if reply.delivered => Ok(reply),
             Ok(reply) => {
-                lock(&self.inner.pending_status_reports).push(work_router::PendingStatusReport {
-                    owner_session_id: item.owner_main_session_id,
-                    report,
-                });
+                execution::keep_status_report(
+                    &self.inner,
+                    work_router::PendingStatusReport {
+                        owner_session_id: item.owner_main_session_id,
+                        report,
+                    },
+                );
                 Ok(reply)
             }
             Err(error) => {
                 let reason = error.to_string();
                 let owner_session_id = item.owner_main_session_id.clone();
-                lock(&self.inner.pending_status_reports).push(work_router::PendingStatusReport {
-                    owner_session_id: owner_session_id.clone(),
-                    report,
-                });
+                execution::keep_status_report(
+                    &self.inner,
+                    work_router::PendingStatusReport {
+                        owner_session_id: owner_session_id.clone(),
+                        report,
+                    },
+                );
                 Ok(work_router::WorkSessionNoticeReply {
                     delivered: false,
                     steered: false,
