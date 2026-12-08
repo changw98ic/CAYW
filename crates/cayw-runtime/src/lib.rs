@@ -416,6 +416,10 @@ pub(crate) struct Inner {
     /// Live agent control for the session that is running a task. Used to deliver
     /// a status notice without enqueueing a second task.
     session_controls: Mutex<BTreeMap<String, cayw_agent::AgentControl>>,
+    /// Test-only barrier: runs once inside the Agent's `AgentEnd` window, after
+    /// the final turn decided to stop and before the run is released.
+    #[cfg(test)]
+    agent_end_hook: Mutex<Option<AgentEndHook>>,
     binding_cache: session::BindingCache,
     changed: Notify,
     submissions_changed: Arc<Notify>,
@@ -485,6 +489,9 @@ impl Drop for Inner {
         self.maintenance_cancel.cancel();
     }
 }
+
+#[cfg(test)]
+pub(crate) type AgentEndHook = Box<dyn FnOnce(&Runtime, &str) + Send>;
 
 #[derive(Clone)]
 pub struct Runtime {
@@ -785,6 +792,8 @@ impl Runtime {
                 in_flight: Mutex::new(BTreeMap::new()),
                 fleet: fleet::FleetRegistry::default(),
                 session_controls: Mutex::new(BTreeMap::new()),
+                #[cfg(test)]
+                agent_end_hook: Mutex::new(None),
                 binding_cache: session::BindingCache::default(),
                 changed: Notify::new(),
                 submissions_changed: Arc::new(Notify::new()),
@@ -3286,6 +3295,100 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// The race behind the intermittent full-chain status-notice failure: a
+    /// child report arrives after the owner's final turn decided to stop but
+    /// before the run released its Agent control. The notice must still reach
+    /// the owner's history exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_notice_during_the_ending_run_is_said_exactly_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let runtime = Runtime::open(
+            temp.path().join("session.db"),
+            workspace,
+            Arc::new(Talk),
+            Model::new("fixture", "test"),
+            RuntimeConfig {
+                main_session: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let owner = runtime.create(Some("Owner".into())).unwrap().id;
+        runtime
+            .create_work_item(
+                serde_json::from_value(serde_json::json!({
+                    "work_id": "work-race",
+                    "owner_main_session_id": owner,
+                    "title": "Race",
+                    "goal": "Report a child task while the owner run ends",
+                    "acceptance_criteria": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let report = work_router::WorkStatusReport {
+            work_id: "work-race".into(),
+            task_id: "task-race".into(),
+            session_id: "child".into(),
+            state: "completed".into(),
+            error: None,
+        };
+        let notice_text = work_router::status_notice_text(&report);
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let seen = replies.clone();
+        let hook_owner = owner.clone();
+        *lock(&runtime.inner.agent_end_hook) = Some(Box::new(move |runtime, session| {
+            assert_eq!(session, hook_owner);
+            lock(&seen).push(runtime.relay_task_status(report).unwrap());
+        }));
+        runtime
+            .prompt(&owner, "hello from the owner", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            lock(&replies).len(),
+            1,
+            "the AgentEnd barrier must run once"
+        );
+
+        // The notice either joined this run or must arrive in a later task;
+        // wait (bounded) for it to settle, never for a fixed time.
+        let count = |runtime: &Runtime| {
+            runtime
+                .get(&owner)
+                .unwrap()
+                .messages
+                .iter()
+                .filter(|message| message.text().contains(&notice_text))
+                .count()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            runtime.wait_idle(&owner).await;
+            let live = runtime.tasks(&owner).unwrap().iter().any(|task| {
+                !matches!(
+                    task.state,
+                    TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+                )
+            });
+            if count(&runtime) > 0 && !live {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "status notice was lost: reply={:?}, pending={}, tasks={:?}",
+                lock(&replies),
+                lock(&runtime.inner.pending_status_reports).len(),
+                runtime.tasks(&owner).unwrap()
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(count(&runtime), 1, "the notice must appear exactly once");
+        assert!(lock(&runtime.inner.pending_status_reports).is_empty());
     }
 
     #[tokio::test]

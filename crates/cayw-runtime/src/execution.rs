@@ -1654,6 +1654,18 @@ async fn execute_with_cells(
         let ctx = listener_context.clone();
         let started_tools = started_tools.clone();
         async move {
+            #[cfg(test)]
+            if matches!(event, AgentEvent::AgentEnd { .. }) {
+                let hook = lock(&ctx.inner.agent_end_hook).take();
+                if let Some(hook) = hook {
+                    hook(
+                        &Runtime {
+                            inner: ctx.inner.clone(),
+                        },
+                        &ctx.lease.session_id,
+                    );
+                }
+            }
             // Persist terminal bookkeeping before applying budgets/cancellation.
             let mut persisted = ctx.inner.store.append_agent_event(&ctx.lease, &event);
             if let Err(error) = &persisted
