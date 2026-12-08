@@ -11,12 +11,12 @@ repository.workspace = true
 async-trait.workspace = true
 axum = { version = "=0.8.4", default-features = false, features = ["http1", "json", "tokio"] }
 cayw-ai.workspace = true
-cayw-agent = { path = "../cayw-agent" }
-cayw-codemode = { path = "../cayw-codemode" }
-cayw-core = { path = "../cayw-core" }
+cayw-agent = { path = "../cayw-agent", version = "0.1.1" }
+cayw-codemode = { path = "../cayw-codemode", version = "0.1.1" }
+cayw-core = { path = "../cayw-core", version = "0.1.1" }
 cayw-codeintel.workspace = true
 cayw-run-inspector.workspace = true
-cayw-ipc = { path = "../cayw-ipc" }
+cayw-ipc = { path = "../cayw-ipc", version = "0.1.1" }
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
@@ -32,8 +32,8 @@ tokio-util.workspace = true
 uuid = { version = "=1.27.0", features = ["v4"] }
 
 [dev-dependencies]
-cayw-runtime = { path = "../cayw-runtime" }
-cayw-cells = { path = "../cayw-cells" }
+cayw-runtime = { path = "../cayw-runtime", version = "0.1.1" }
+cayw-cells = { path = "../cayw-cells", version = "0.1.1" }
 tempfile = "3"
 reqwest.workspace = true
 

@@ -1,0 +1,99 @@
+{
+  "source": "docs/validation/swe-bench-pro-v2-sol-batches-01-03.json",
+  "dataset": {
+    "revision": "2d52cb3df914a3fcf80c7f66738b3a88ae37fc50",
+    "parquet_url": "https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro/resolve/2d52cb3df914a3fcf80c7f66738b3a88ae37fc50/data/default/test-00000-of-00001.parquet",
+    "sha256": "1067f72c1f43bbc578276888625db3b836cebb535546c9eaf824c5d5dd104a7f",
+    "dataset_rows": 642
+  },
+  "verifier_revision": "66f92766bba642462d4bbe5479e83f91f9211862",
+  "baseline_model": "codex/gpt-6.2-sol",
+  "baseline_cayw_source": "5fcd012cff86f01d6df2ba8f938bc828341f28f1",
+  "tasks": [
+    {
+      "number": 1,
+      "instance_id": "instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693",
+      "repo": "navidrome/navidrome",
+      "language": "Go",
+      "base_commit": "ac4ceab14342bbcb42a6d57bba99e5f933023839",
+      "image": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-bf2bcb12799b21069f137749e0c331f761d1f693",
+      "image_id": "sha256:589296245df45acbc182b4c6937ed1eaf116683909c853bb52b8aec7429b8fa2",
+      "official_hard": true,
+      "tests_required": 3,
+      "baseline": {
+        "state": "resolved",
+        "tests_passed": 3,
+        "cayw_test_run_calls": 0,
+        "patch_sha256": "c391bc4d270d9123463b39f9b69eb5c8da96be6f9a0e3c8a0054960d773a5e44"
+      }
+    },
+    {
+      "number": 3,
+      "instance_id": "instance_flipt-io__flipt-e2bd19dafa7166c96b082fb2a59eb54b4be0d778",
+      "repo": "flipt-io/flipt",
+      "language": "Go",
+      "base_commit": "0eaf98f050d86247bfe9bd7e41178865cb585060",
+      "image": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-e2bd19dafa7166c96b082fb2a59eb54b4be0d778",
+      "image_id": "sha256:d9406e9abd9b059ef5968de680e8fe9269492c8d24dac98a7f7c1529703d683d",
+      "official_hard": true,
+      "tests_required": 10,
+      "baseline": {
+        "state": "resolved",
+        "tests_passed": 10,
+        "cayw_test_run_calls": 0,
+        "patch_sha256": "7b55cf4c2297dd95473a6e56917251b7a1f232e55987deef4d24911545f6378c"
+      }
+    },
+    {
+      "number": 12,
+      "instance_id": "instance_future-architect__vuls-2923cbc645fbc7a37d50398eb2ab8febda8c3264",
+      "repo": "future-architect/vuls",
+      "language": "Go",
+      "base_commit": "7c209cc9dc71e30bf762677d6a380ddc93d551ec",
+      "image": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_future-architect__vuls-2923cbc645fbc7a37d50398eb2ab8febda8c3264",
+      "image_id": "sha256:30bfafd98978e528570f2ba6de3206503fdf8010ac49cacfc9a24982b5bd9a60",
+      "official_hard": false,
+      "tests_required": 9,
+      "baseline": {
+        "state": "resolved",
+        "tests_passed": 9,
+        "cayw_test_run_calls": 0,
+        "patch_sha256": "fb29d329b1ee558bba30d875ab6f4c548f1f13e66267c4d866532508d0bf5384"
+      }
+    },
+    {
+      "number": 14,
+      "instance_id": "instance_flipt-io__flipt-ea9a2663b176da329b3f574da2ce2a664fc5b4a1",
+      "repo": "flipt-io/flipt",
+      "language": "Go",
+      "base_commit": "866ba43dd49c238c97831362cdab50630b0b9aa7",
+      "image": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-ea9a2663b176da329b3f574da2ce2a664fc5b4a1",
+      "image_id": "sha256:5077458506eacb5da34c654a234327164c3076239d1a488291f23284bc2f422f",
+      "official_hard": false,
+      "tests_required": 47,
+      "baseline": {
+        "state": "resolved",
+        "tests_passed": 47,
+        "cayw_test_run_calls": 0,
+        "patch_sha256": "dc0444b47303d27dd04828ff8d86efd541d05fcee74c5c6ba5995a16ca872561"
+      }
+    },
+    {
+      "number": 15,
+      "instance_id": "instance_gravitational__teleport-ba6c4a135412c4296dd5551bd94042f0dc024504-v626ec2a48416b10a88641359a169d99e935ff037",
+      "repo": "gravitational/teleport",
+      "language": "Go",
+      "base_commit": "396812cebff3ebfd075bbed04acefc65e787a537",
+      "image": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_gravitational__teleport-ba6c4a135412c4296dd5551bd94042f0dc024504-v626ec2a48416b10a88641359a169d99e935ff037",
+      "image_id": "sha256:3c2a26bd33e7805e4d6420813c729f918355521ea71383645fe8dfa0395d6afb",
+      "official_hard": false,
+      "tests_required": 16,
+      "baseline": {
+        "state": "resolved",
+        "tests_passed": 16,
+        "cayw_test_run_calls": 0,
+        "patch_sha256": "9ebb84d69c988ebbfd8516f4750279d9fd5962264293167bc54674fc4b6f8a59"
+      }
+    }
+  ]
+}
