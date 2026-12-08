@@ -25,7 +25,7 @@ jobs:
     name: swe-bench regression / offline
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Offline self-tests
         run: python3 scripts/test_trace_check.py
