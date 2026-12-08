@@ -410,12 +410,13 @@ impl CellManager {
                     None => outputs > request.cursor || yielded || permission_yield || dead,
                 }
             };
-            let publishing_terminal = run
-                .record
-                .lock()
-                .expect("cell lock poisoned")
-                .status
-                .is_terminal()
+            let publishing_terminal = (run.finishing.load(Ordering::Acquire)
+                || run
+                    .record
+                    .lock()
+                    .expect("cell lock poisoned")
+                    .status
+                    .is_terminal())
                 && run.live.load(Ordering::Acquire);
             if publishing_terminal {
                 let _ = changed.changed().await;
@@ -670,6 +671,11 @@ pub(crate) struct Run {
     resume_tx: mpsc::Sender<()>,
     pub(crate) exited: AtomicBool,
     durability_failed: AtomicBool,
+    /// Set once the VM returned and the final result is being published. From
+    /// here until the VM is torn down, a waiter must not be handed a page: the
+    /// return value is committed as an output before the terminal status, and a
+    /// page in between is a live, non-terminal cell that is already finishing.
+    finishing: AtomicBool,
 }
 struct RunLimits {
     cell: CellLimits,
@@ -706,6 +712,7 @@ impl Run {
             resume_tx,
             exited: AtomicBool::new(false),
             durability_failed: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
         })
     }
     pub(crate) fn id(&self) -> String {
@@ -866,6 +873,7 @@ impl Run {
     }
     fn complete_report(&self, report: ExecutionReport, mut error: Option<String>) {
         // All explicit outputs were validated and committed live by VmServices.
+        self.finishing.store(true, Ordering::Release);
         if !self.exited.load(Ordering::Acquire)
             && error.is_none()
             && report.return_value != Value::Null
