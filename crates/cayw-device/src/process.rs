@@ -1489,14 +1489,52 @@ mod unix {
             Ok(true)
         }
 
+        /// Signal the managed group again after termination. Unlike `signal`,
+        /// this never reads the leader's startup identity: the leader is usually
+        /// a zombie here. It is fenced only by our own unreaped child: no
+        /// signal is sent once the leader is reaped or lost, because only an
+        /// unreaped leader keeps the PGID from being reused.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn signal_remaining_members(&mut self) -> io::Result<()> {
+            let mut identity = lock(&self.identity);
+            let Some(pid) = identity.pid else {
+                return Ok(());
+            };
+            if pid != self.child.id() {
+                return Err(io::Error::other(
+                    "process identity does not match the owned child",
+                ));
+            }
+            observe_identity(&mut identity)?;
+            if identity.lost {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            match signal_group(pid) {
+                // ESRCH: the group emptied meanwhile. EPERM: Darwin refuses a
+                // group with only zombies or a dying member; the caller's next
+                // group inspection decides whether anything is still running.
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) => {
+                    Ok(())
+                }
+                result => result,
+            }
+        }
+
         fn finish(&mut self) -> io::Result<ExitStatus> {
             self.terminate()?;
             // EOF and waiting for the leader do not prove that descendants
             // which closed their pipes have stopped. Keep the reservation until
             // the OS reports no running member in the managed process group.
+            //
+            // One group SIGKILL is not enough: Darwin does not fence kill(-pgid)
+            // against a fork in progress, so a child created while the signal
+            // was delivered can survive in the group after its parent died.
+            // Keep signalling the group until it is empty. The unreaped leader
+            // pins the PGID, so the signal can reach only this group.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             while group_has_running_members(self.child.id())? {
                 std::thread::sleep(Duration::from_millis(5));
+                self.signal_remaining_members()?;
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             for identity in &self.observed {
@@ -1799,6 +1837,82 @@ mod unix {
             }
         }
         Ok(false)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    mod late_member_tests {
+        use super::*;
+
+        // A member that enters the managed group after the group SIGKILL (as a
+        // child whose fork raced that signal does on Darwin) must not keep the
+        // supervisor waiting forever: cleanup signals the group again.
+        #[test]
+        fn a_member_that_appears_after_the_group_kill_is_killed_before_finish() {
+            let child = Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let leader = child.id();
+            let identity = Arc::new(Mutex::new(interactive::LeaderIdentity {
+                pid: Some(leader),
+                ..Default::default()
+            }));
+            let mut group = ProcessGroup {
+                child,
+                identity,
+                admission_closed: Arc::default(),
+                termination_sent: false,
+                reaped: false,
+                observer: None,
+                observed: BTreeSet::new(),
+                records_closed: false,
+                ledger: Arc::default(),
+            };
+            group.terminate().unwrap();
+            assert!(group.termination_sent);
+            // Wait (by WNOWAIT, without reaping) until the leader is a zombie, so
+            // the late member joins a group whose only signal was already sent.
+            while !group.leader_exited().unwrap() {
+                std::thread::yield_now();
+            }
+            let mut late = Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(leader as libc::pid_t)
+                .spawn()
+                .unwrap();
+            let late_pid = late.id();
+            assert!(group_has_running_members(leader).unwrap());
+
+            let (done, finished) = std::sync::mpsc::channel();
+            let supervisor = std::thread::spawn(move || {
+                let status = group.finish();
+                let reaped = group.reaped;
+                let _ = done.send((status.map(|status| status.success()), reaped));
+                group
+            });
+            let outcome = finished.recv_timeout(Duration::from_secs(20));
+            if outcome.is_err() {
+                // Do not leak the survivor or the supervisor on failure.
+                let _ = late.kill();
+            }
+            let (status, reaped) = outcome.expect("cleanup waited forever for a late group member");
+            assert!(!status.unwrap());
+            assert!(reaped);
+            let late_status = late.wait().unwrap();
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&late_status),
+                Some(libc::SIGKILL),
+                "the late member {late_pid} was not killed by group cleanup"
+            );
+            drop(supervisor.join().unwrap());
+        }
     }
 
     #[cfg(all(test, target_os = "macos"))]
