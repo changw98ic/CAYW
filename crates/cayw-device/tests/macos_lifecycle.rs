@@ -328,7 +328,15 @@ async fn a_leader_that_changes_its_own_process_group_is_still_reaped() {
         let helper_identity = cayw_device::ProcessIdentity::observe(helper).unwrap();
         assert_eq!(helper_identity.process_group, helper);
         assert!(incarnation_is_running(helper_identity).unwrap());
-        let regrouped = rc == 0 && directory.join("regrouped.pid").exists();
+        // The fixture writes regroup.rc first and regrouped.pid afterwards, so
+        // rc alone does not mean the second marker exists yet. Wait for its
+        // parseable pid instead of sampling its existence.
+        let regrouped = if rc == 0 {
+            let _: u32 = parsed_marker(&directory, "regrouped.pid").await;
+            true
+        } else {
+            false
+        };
         let changed = cayw_device::ProcessIdentity::observe(leader).unwrap();
         assert_eq!(changed.started_seconds, original.started_seconds);
         assert_eq!(changed.started_microseconds, original.started_microseconds);
