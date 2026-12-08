@@ -21,7 +21,7 @@
 //! without asserting completion. Unsupported platforms fail closed; the macOS
 //! validation does not establish acceptance on another platform.
 //!
-//! This is not a sandbox: allowed programs have the host user's OS access and
+//! Device itself is not a sandbox: allowed programs have the host user's OS access and
 //! can deliberately escape a process group, for example using `setsid`. No signal
 //! authority is granted over an escaped group. An observed escaped incarnation
 //! keeps drain pending until it stops; an unreadable identity is an error. A
@@ -31,13 +31,21 @@
 //! false if EOF cannot be confirmed.
 //! Resource reservations account only for host-declared memory and task count;
 //! GPU requests, hard memory limits, and CPU quotas are explicitly rejected.
+//!
+//! An optional OS-level sandbox is available through [`sandbox`]: hosts wrap a
+//! [`DirectoryProcessSpec`] with Anthropic's `sandbox-runtime` (`srt`) before
+//! launch. Only callers that apply it are covered; see that module.
 
 mod process;
+pub mod sandbox;
 mod scheduler;
 
 pub use process::{
     CleanupResource, InteractiveLimits, InteractiveProcess, ManagedStdin, ManagedStdout,
     ProcessCleanup, ProcessControl, ProcessIdentity, ProcessObserver, ProcessRunner,
+};
+pub use sandbox::{
+    SandboxConfig, SandboxError, SandboxLease, SandboxMode, SandboxRecord, SandboxResolution,
 };
 pub use scheduler::{
     ResourceLimits, ResourcePermit, ResourceRequest, ResourceScheduler, ResourceUsage, SessionId,

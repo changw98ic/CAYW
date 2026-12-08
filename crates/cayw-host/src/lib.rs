@@ -28,6 +28,7 @@ pub use cayw_device::{
     DeviceError, DirectoryProcessSpec, ProcessIdentity, ProcessIo, ProcessObserver, ProcessResult,
     ProcessRunner, ProcessSpec, TerminationReason,
 };
+pub use cayw_device::{SandboxConfig, SandboxMode};
 pub use process::runner;
 use serde::Serialize;
 use serde_json::Value;
@@ -600,6 +601,14 @@ pub struct HostConfig {
     /// Optional external sink for cropped vision images (e.g. Device storage).
     pub vision_sink: Option<Arc<dyn cayw_vision::ImageSink>>,
     pub external: Option<Arc<dyn ExternalHost>>,
+    /// Optional OS-level sandbox (Anthropic `sandbox-runtime`, `srt`) for
+    /// `build/test/check/lint/format.run` profile processes. Off by default.
+    /// Every profile result carries a `sandbox` record saying whether it was
+    /// enforced. `Required` refuses to launch without `srt`; `Auto` launches
+    /// unsandboxed only with `enforced: false` and the reason in that record.
+    /// Git and terminal handoffs are not wrapped; a non-Off mode therefore
+    /// rejects terminal handoffs instead of leaving them silently unsandboxed.
+    pub sandbox: cayw_device::SandboxConfig,
 }
 impl Default for HostConfig {
     fn default() -> Self {
@@ -628,6 +637,7 @@ impl Default for HostConfig {
             vision: None,
             vision_sink: None,
             external: None,
+            sandbox: cayw_device::SandboxConfig::default(),
         }
     }
 }
@@ -659,6 +669,14 @@ impl HostConfig {
         }
         if let Some(program) = &self.git_program {
             process::validate_program(program)?;
+        }
+        self.sandbox
+            .validate()
+            .map_err(|error| failure(error.to_string()))?;
+        if self.sandbox.mode != cayw_device::SandboxMode::Off && self.terminal_handoffs.is_some() {
+            return Err(failure(
+                "sandbox does not cover terminal handoffs; disable one of them",
+            ));
         }
         git::validate_config(self)?;
         if let Some(config) = &self.terminal_handoffs {
@@ -736,6 +754,10 @@ struct Safety {
 pub struct Host {
     write_policy: cayw_workspace::DirectoryWritePolicy,
     root: Arc<Dir>,
+    /// Canonical path the root was opened from. Used only to tell the OS
+    /// sandbox which directory is writable; checked against `root` per launch.
+    root_path: Arc<PathBuf>,
+    sandbox: Arc<cayw_device::SandboxResolution>,
     gate: Arc<dyn PermissionGate>,
     audit: Arc<dyn AuditSink>,
     config: Arc<HostConfig>,
@@ -780,7 +802,7 @@ impl Host {
         let root_path = root.as_ref().canonicalize().map_err(io_error)?;
         let root =
             Dir::open_ambient_dir(&root_path, cap_std::ambient_authority()).map_err(io_error)?;
-        Self::from_root(root, gate, audit, config)
+        Self::from_root(root, root_path, gate, audit, config)
     }
     /// Creates a separate task's admission and process state over this same held
     /// directory. It never clears this Host's safety, budgets or pending fences.
@@ -791,6 +813,7 @@ impl Host {
     ) -> Result<Self, CapabilityError> {
         let mut host = Self::from_root(
             self.root.try_clone().map_err(io_error)?,
+            (*self.root_path).clone(),
             gate,
             audit,
             (*self.config).clone(),
@@ -803,6 +826,7 @@ impl Host {
     }
     fn from_root(
         root: Dir,
+        root_path: PathBuf,
         gate: Arc<dyn PermissionGate>,
         audit: Arc<dyn AuditSink>,
         mut config: HostConfig,
@@ -867,7 +891,8 @@ impl Host {
                 return Err(failure("duplicate host capability"));
             }
         }
-        let runner = process::runner(&config)?;
+        let sandbox = config.sandbox.resolve();
+        let runner = process::runner_with_sandbox(&config, &sandbox)?;
         let terminal = config
             .terminal_handoffs
             .clone()
@@ -878,6 +903,8 @@ impl Host {
         Ok(Self {
             write_policy: cayw_workspace::DirectoryWritePolicy::default(),
             root: Arc::new(root),
+            root_path: Arc::new(root_path),
+            sandbox: Arc::new(sandbox),
             gate,
             audit,
             config: Arc::new(config),
@@ -981,6 +1008,8 @@ impl Host {
         Ok(Self {
             write_policy: self.write_policy.clone(),
             root: self.root.clone(),
+            root_path: self.root_path.clone(),
+            sandbox: self.sandbox.clone(),
             gate,
             audit,
             config: self.config.clone(),

@@ -42,23 +42,33 @@ pub(crate) fn validate_program(program: &Path) -> Result<(), CapabilityError> {
     Ok(())
 }
 pub fn runner(config: &HostConfig) -> Result<ProcessRunner, CapabilityError> {
-    let programs = config
-        .git_program
-        .iter()
-        .cloned()
-        .chain(
-            config
-                .terminal_handoffs
-                .iter()
-                .flat_map(|terminal| terminal.profiles.values())
-                .map(|profile| profile.program.clone()),
-        )
-        .chain(
-            config
-                .profiles
-                .values()
-                .map(|profile| profile.program.clone()),
-        );
+    runner_with_sandbox(config, &config.sandbox.resolve())
+}
+
+/// The resolved `srt` launcher is allowed only when the sandbox is usable.
+pub(crate) fn runner_with_sandbox(
+    config: &HostConfig,
+    sandbox: &cayw_device::SandboxResolution,
+) -> Result<ProcessRunner, CapabilityError> {
+    let programs = sandbox.launcher_program().into_iter().chain(
+        config
+            .git_program
+            .iter()
+            .cloned()
+            .chain(
+                config
+                    .terminal_handoffs
+                    .iter()
+                    .flat_map(|terminal| terminal.profiles.values())
+                    .map(|profile| profile.program.clone()),
+            )
+            .chain(
+                config
+                    .profiles
+                    .values()
+                    .map(|profile| profile.program.clone()),
+            ),
+    );
     ProcessRunner::new(programs).map_err(|error| failure(error.to_string()))
 }
 
@@ -1131,7 +1141,8 @@ pub(crate) async fn execute(
             if host.runner.is_closed() {
                 return Err(failure("process runner is closed"));
             }
-            let mut spec = profile_spec(host, name, arguments)?;
+            let spec = profile_spec(host, name, arguments)?;
+            let (mut spec, sandbox, _lease) = sandbox_spec(host, spec)?;
             check(cancel, deadline)?;
             spec.timeout = crate::min_opt(
                 spec.timeout,
@@ -1144,14 +1155,117 @@ pub(crate) async fn execute(
                 .runner
                 .run_in_directory_with_resources(spec, cancel.clone(), None::<()>)
                 .await
-                .map_err(device_error)?;
-            process_value(
+                .map_err(|error| {
+                    let mut error = device_error(error);
+                    error.message =
+                        format!("{} (sandbox: {})", error.message, sandbox_summary(&sandbox));
+                    error
+                })?;
+            let mut value = process_value(
                 result,
                 output_filter_options(host, name),
                 host.config.content_store.as_deref(),
             )
+            .map_err(|mut error| {
+                error.message =
+                    format!("{} (sandbox: {})", error.message, sandbox_summary(&sandbox));
+                error
+            })?;
+            value["sandbox"] = sandbox_value(&sandbox);
+            Ok(value)
         }
         _ => Err(failure("unknown process capability")),
+    }
+}
+
+/// Applies the configured OS sandbox to one profile launch. The workspace path
+/// handed to `srt` must still name the held root; a renamed or replaced root
+/// fails closed instead of granting writes to whatever now has that path.
+fn sandbox_spec(
+    host: &Host,
+    spec: DirectoryProcessSpec,
+) -> Result<
+    (
+        DirectoryProcessSpec,
+        cayw_device::SandboxRecord,
+        Option<cayw_device::SandboxLease>,
+    ),
+    CapabilityError,
+> {
+    if host.sandbox.mode() != cayw_device::SandboxMode::Off
+        && host.sandbox.launcher_program().is_some()
+    {
+        verify_root_path(host)?;
+    }
+    host.sandbox
+        .wrap(spec, &host.root_path)
+        .map_err(|error| failure(error.to_string()))
+}
+
+#[cfg(unix)]
+fn verify_root_path(host: &Host) -> Result<(), CapabilityError> {
+    use std::os::unix::fs::MetadataExt;
+    let held = host
+        .root
+        .try_clone()
+        .map_err(io_error)?
+        .into_std_file()
+        .metadata()
+        .map_err(io_error)?;
+    let named = std::fs::metadata(host.root_path.as_path()).map_err(|error| {
+        failure(format!(
+            "sandbox cannot confirm the workspace path: {error}"
+        ))
+    })?;
+    if held.dev() != named.dev() || held.ino() != named.ino() {
+        return Err(failure(
+            "workspace path no longer names the held root; refusing sandboxed launch",
+        ));
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn verify_root_path(_: &Host) -> Result<(), CapabilityError> {
+    Err(failure("sandbox is only supported on Unix hosts"))
+}
+
+pub(crate) fn sandbox_value(record: &cayw_device::SandboxRecord) -> Value {
+    let paths = |paths: &[std::path::PathBuf]| {
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut value = json!({
+        "mode": record.mode.as_str(),
+        "enforced": record.enforced,
+    });
+    if let Some(backend) = record.backend {
+        value["backend"] = json!(backend);
+    }
+    if let Some(srt) = &record.srt {
+        value["srt"] = json!(srt.to_string_lossy());
+    }
+    if let Some(reason) = &record.reason {
+        value["reason"] = json!(reason);
+    }
+    if record.enforced {
+        value["allow_write"] = json!(paths(&record.allow_write));
+        value["allowed_domains"] = json!(record.allowed_domains);
+        value["deny_read"] = json!(paths(&record.deny_read));
+    }
+    value
+}
+
+fn sandbox_summary(record: &cayw_device::SandboxRecord) -> String {
+    if record.enforced {
+        format!("{} enforced", record.mode.as_str())
+    } else {
+        format!(
+            "{} not enforced: {}",
+            record.mode.as_str(),
+            record.reason.as_deref().unwrap_or("unknown")
+        )
     }
 }
 
