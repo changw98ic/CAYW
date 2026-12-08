@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
@@ -42,23 +42,33 @@ pub(crate) fn validate_program(program: &Path) -> Result<(), CapabilityError> {
     Ok(())
 }
 pub fn runner(config: &HostConfig) -> Result<ProcessRunner, CapabilityError> {
-    let programs = config
-        .git_program
-        .iter()
-        .cloned()
-        .chain(
-            config
-                .terminal_handoffs
-                .iter()
-                .flat_map(|terminal| terminal.profiles.values())
-                .map(|profile| profile.program.clone()),
-        )
-        .chain(
-            config
-                .profiles
-                .values()
-                .map(|profile| profile.program.clone()),
-        );
+    runner_with_sandbox(config, &config.sandbox.resolve())
+}
+
+/// The resolved `srt` launcher is allowed only when the sandbox is usable.
+pub(crate) fn runner_with_sandbox(
+    config: &HostConfig,
+    sandbox: &cayw_device::SandboxResolution,
+) -> Result<ProcessRunner, CapabilityError> {
+    let programs = sandbox.launcher_program().into_iter().chain(
+        config
+            .git_program
+            .iter()
+            .cloned()
+            .chain(
+                config
+                    .terminal_handoffs
+                    .iter()
+                    .flat_map(|terminal| terminal.profiles.values())
+                    .map(|profile| profile.program.clone()),
+            )
+            .chain(
+                config
+                    .profiles
+                    .values()
+                    .map(|profile| profile.program.clone()),
+            ),
+    );
     ProcessRunner::new(programs).map_err(|error| failure(error.to_string()))
 }
 
@@ -1131,7 +1141,8 @@ pub(crate) async fn execute(
             if host.runner.is_closed() {
                 return Err(failure("process runner is closed"));
             }
-            let mut spec = profile_spec(host, name, arguments)?;
+            let spec = profile_spec(host, name, arguments)?;
+            let (mut spec, sandbox, _lease) = sandbox_spec(host, spec)?;
             check(cancel, deadline)?;
             spec.timeout = crate::min_opt(
                 spec.timeout,
@@ -1144,14 +1155,239 @@ pub(crate) async fn execute(
                 .runner
                 .run_in_directory_with_resources(spec, cancel.clone(), None::<()>)
                 .await
-                .map_err(device_error)?;
-            process_value(
+                .map_err(|error| {
+                    let mut error = device_error(error);
+                    error.message =
+                        format!("{} (sandbox: {})", error.message, sandbox_summary(&sandbox));
+                    error
+                })?;
+            let mut value = process_value(
                 result,
                 output_filter_options(host, name),
                 host.config.content_store.as_deref(),
             )
+            .map_err(|mut error| {
+                error.message =
+                    format!("{} (sandbox: {})", error.message, sandbox_summary(&sandbox));
+                error
+            })?;
+            value["sandbox"] = sandbox_value(&sandbox);
+            Ok(value)
         }
         _ => Err(failure("unknown process capability")),
+    }
+}
+
+/// Applies the configured OS sandbox to one profile launch. `srt` can only be
+/// told writable paths by name, so the workspace is named by the current path
+/// of the held root handle (after a rename this is the moved directory, which
+/// is still the held root). A held root that no longer has any name, or whose
+/// current name belongs to another directory, fails closed.
+fn sandbox_spec(
+    host: &Host,
+    spec: DirectoryProcessSpec,
+) -> Result<
+    (
+        DirectoryProcessSpec,
+        cayw_device::SandboxRecord,
+        Option<cayw_device::SandboxLease>,
+    ),
+    CapabilityError,
+> {
+    let mut workspace = (*host.root_path).clone();
+    if host.sandbox.mode() != cayw_device::SandboxMode::Off
+        && host.sandbox.launcher_program().is_some()
+    {
+        workspace = held_root_path(host)?;
+        ensure_program_executable(&spec.program)?;
+    }
+    host.sandbox
+        .wrap(spec, &workspace)
+        .map_err(|error| failure(error.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn executable_by_caller(program: &Path, _: &std::fs::Metadata) -> Result<bool, CapabilityError> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(program.as_os_str().as_bytes())
+        .map_err(|_| failure("launch process: program path contains NUL"))?;
+    unsafe extern "C" {
+        fn faccessat(
+            dirfd: std::os::raw::c_int,
+            path: *const std::os::raw::c_char,
+            mode: std::os::raw::c_int,
+            flags: std::os::raw::c_int,
+        ) -> std::os::raw::c_int;
+    }
+    const AT_FDCWD: std::os::raw::c_int = -100;
+    const AT_EACCESS: std::os::raw::c_int = 0x200;
+    const X_OK: std::os::raw::c_int = 1;
+    // SAFETY: path is a live NUL-terminated string; faccessat only reads it.
+    Ok(unsafe { faccessat(AT_FDCWD, path.as_ptr(), X_OK, AT_EACCESS) } == 0)
+}
+
+/// macOS has no `AT_EACCESS`; use the mode bits for the caller's uid/gid.
+#[cfg(not(target_os = "linux"))]
+fn executable_by_caller(_: &Path, metadata: &std::fs::Metadata) -> Result<bool, CapabilityError> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = metadata.mode();
+    // SAFETY: geteuid/getegid have no preconditions.
+    let (uid, gid) = unsafe { (libc_geteuid(), libc_getegid()) };
+    let allowed = if uid == 0 {
+        mode & 0o111 != 0
+    } else if uid == metadata.uid() {
+        mode & 0o100 != 0
+    } else if gid == metadata.gid() {
+        mode & 0o010 != 0
+    } else {
+        mode & 0o001 != 0
+    };
+    Ok(allowed)
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn libc_geteuid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+#[cfg(not(target_os = "linux"))]
+unsafe fn libc_getegid() -> u32 {
+    unsafe extern "C" {
+        fn getegid() -> u32;
+    }
+    unsafe { getegid() }
+}
+
+/// Without the sandbox, Device reports a profile program that cannot be
+/// executed as a known launch failure. With `srt` in front, `srt` or
+/// `/usr/bin/env` would report it as exit 126/127 instead. Check the program
+/// first so the failure stays a known failure.
+fn ensure_program_executable(program: &Path) -> Result<(), CapabilityError> {
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::metadata(program).map_err(|error| {
+            failure(format!(
+                "launch process: cannot inspect {}: {error}",
+                program.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(failure(format!(
+                "launch process: {} is not a regular file",
+                program.display()
+            )));
+        }
+        let allowed = executable_by_caller(program, &metadata)?;
+        if !allowed {
+            let error = std::io::Error::last_os_error();
+            return Err(failure(format!(
+                "launch process: cannot execute {}: {error}",
+                program.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = program;
+        Ok(())
+    }
+}
+
+fn held_root_path(host: &Host) -> Result<PathBuf, CapabilityError> {
+    use std::os::unix::fs::MetadataExt;
+    let held_file = host.root.try_clone().map_err(io_error)?.into_std_file();
+    let current = current_directory_path(&held_file).map_err(|error| {
+        failure(format!(
+            "sandbox cannot find the current path of the held workspace: {error}"
+        ))
+    })?;
+    let held = held_file.metadata().map_err(io_error)?;
+    let named = std::fs::metadata(&current).map_err(|error| {
+        failure(format!(
+            "sandbox cannot confirm the workspace path: {error}"
+        ))
+    })?;
+    if held.dev() != named.dev() || held.ino() != named.ino() {
+        return Err(failure(
+            "workspace path no longer names the held root; refusing sandboxed launch",
+        ));
+    }
+    Ok(current)
+}
+
+#[cfg(target_os = "linux")]
+fn current_directory_path(held: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd()))
+}
+
+#[cfg(target_os = "macos")]
+fn current_directory_path(held: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    const F_GETPATH: std::os::raw::c_int = 50;
+    let mut bytes = [0u8; 1024];
+    unsafe extern "C" {
+        fn fcntl(fd: std::os::raw::c_int, command: std::os::raw::c_int, ...)
+        -> std::os::raw::c_int;
+    }
+    // SAFETY: held owns this fd; F_GETPATH writes at most PATH_MAX bytes into
+    // this live buffer and does not reopen any path.
+    if unsafe { fcntl(held.as_raw_fd(), F_GETPATH, bytes.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    Ok(std::ffi::OsString::from_vec(bytes[..end].to_vec()).into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn current_directory_path(_: &std::fs::File) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+pub(crate) fn sandbox_value(record: &cayw_device::SandboxRecord) -> Value {
+    let paths = |paths: &[std::path::PathBuf]| {
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut value = json!({
+        "mode": record.mode.as_str(),
+        "enforced": record.enforced,
+    });
+    if let Some(backend) = record.backend {
+        value["backend"] = json!(backend);
+    }
+    if let Some(srt) = &record.srt {
+        value["srt"] = json!(srt.to_string_lossy());
+    }
+    if let Some(reason) = &record.reason {
+        value["reason"] = json!(reason);
+    }
+    if record.enforced {
+        value["allow_write"] = json!(paths(&record.allow_write));
+        value["allowed_domains"] = json!(record.allowed_domains);
+        value["deny_read"] = json!(paths(&record.deny_read));
+    }
+    value
+}
+
+fn sandbox_summary(record: &cayw_device::SandboxRecord) -> String {
+    if record.enforced {
+        format!("{} enforced", record.mode.as_str())
+    } else {
+        format!(
+            "{} not enforced: {}",
+            record.mode.as_str(),
+            record.reason.as_deref().unwrap_or("unknown")
+        )
     }
 }
 

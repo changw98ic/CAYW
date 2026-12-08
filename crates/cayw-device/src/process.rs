@@ -1791,6 +1791,12 @@ mod unix {
         }
         let _parent = fields.next().ok_or_else(invalid)?;
         let group = fields.next().ok_or_else(invalid)?;
+        // A reaped task whose sighand is already detached prints pgrp -1 with
+        // state X (see process::identity). That is an exited member, reported
+        // with group 0 so it never counts as a running member of any group.
+        if group == b"-1" && matches!(state[0], b'Z' | b'X' | b'x') {
+            return Ok((0, state[0]));
+        }
         let group = std::str::from_utf8(group)
             .ok()
             .and_then(|value| value.parse::<u32>().ok())

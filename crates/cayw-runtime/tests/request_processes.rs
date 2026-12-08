@@ -105,7 +105,7 @@ impl Provider for Script {
 }
 
 fn config(mode: &str) -> RuntimeConfig {
-    RuntimeConfig {
+    let mut config = RuntimeConfig {
         max_concurrent_runs: 1,
         max_queued_runs: 1,
         max_run_time: Some(Duration::from_secs(45)),
@@ -145,7 +145,14 @@ fn config(mode: &str) -> RuntimeConfig {
             )],
         }),
         ..Default::default()
-    }
+    };
+    // The project fixture writes its own PID to `project.pid`, and these tests
+    // observe that PID from the test process. On Linux `srt` puts the sandboxed
+    // command in a new PID namespace, so the marker would hold a namespace-local
+    // PID. Request/process ownership is what these tests check, so they opt out
+    // of the OS sandbox explicitly instead of weakening those checks.
+    config.host.sandbox.mode = cayw_host::SandboxMode::Off;
+    config
 }
 fn script(tail: &str) -> String {
     format!(
