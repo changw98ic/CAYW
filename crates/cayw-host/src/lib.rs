@@ -602,12 +602,14 @@ pub struct HostConfig {
     pub vision_sink: Option<Arc<dyn cayw_vision::ImageSink>>,
     pub external: Option<Arc<dyn ExternalHost>>,
     /// Optional OS-level sandbox (Anthropic `sandbox-runtime`, `srt`) for
-    /// `build/test/check/lint/format.run` profile processes. Off by default.
+    /// `build/test/check/lint/format.run` profile processes. `Auto` by default:
+    /// a machine without `srt` keeps running as before and records it.
     /// Every profile result carries a `sandbox` record saying whether it was
     /// enforced. `Required` refuses to launch without `srt`; `Auto` launches
     /// unsandboxed only with `enforced: false` and the reason in that record.
-    /// Git and terminal handoffs are not wrapped; a non-Off mode therefore
-    /// rejects terminal handoffs instead of leaving them silently unsandboxed.
+    /// Git and terminal handoffs are not wrapped. Only `Required` rejects
+    /// `terminal_handoffs`; in `Auto` they keep working and each
+    /// `exec_command` result records that the terminal is not sandboxed.
     pub sandbox: cayw_device::SandboxConfig,
 }
 impl Default for HostConfig {
@@ -673,7 +675,9 @@ impl HostConfig {
         self.sandbox
             .validate()
             .map_err(|error| failure(error.to_string()))?;
-        if self.sandbox.mode != cayw_device::SandboxMode::Off && self.terminal_handoffs.is_some() {
+        if self.sandbox.mode == cayw_device::SandboxMode::Required
+            && self.terminal_handoffs.is_some()
+        {
             return Err(failure(
                 "sandbox does not cover terminal handoffs; disable one of them",
             ));
@@ -1297,7 +1301,7 @@ impl Host {
                     .terminal
                     .as_ref()
                     .ok_or_else(|| failure("terminal handoffs are disabled"))?;
-                terminal::execute(
+                let result = terminal::execute(
                     manager,
                     &self.root,
                     self.runner.clone(),
@@ -1306,7 +1310,33 @@ impl Host {
                     cancel,
                     deadline,
                 )
-                .await
+                .await;
+                // Terminal handoffs are never wrapped. The launch record of
+                // `exec_command` says so, and the audit settlement stores it
+                // with the result.
+                if name == "exec_command" {
+                    let record = self
+                        .sandbox
+                        .uncovered_record("terminal handoffs are not covered by the OS sandbox");
+                    match result {
+                        Ok(mut value) if value.is_object() => {
+                            value["sandbox"] = process::sandbox_value(&record);
+                            Ok(value)
+                        }
+                        Err(mut error) => {
+                            error.message = format!(
+                                "{} (sandbox: {} not enforced: {})",
+                                error.message,
+                                record.mode.as_str(),
+                                record.reason.as_deref().unwrap_or("unknown")
+                            );
+                            Err(error)
+                        }
+                        other => other,
+                    }
+                } else {
+                    result
+                }
             }
             Executor::Profile => {
                 let (workspace, workspace_deadline) = self.open_workspace(cancel, deadline).await?;

@@ -32,9 +32,10 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SandboxMode {
     /// No OS sandbox. Results still carry an explicit `enforced: false` record.
-    #[default]
     Off,
     /// Use `srt` when it resolves; otherwise run unsandboxed with a recorded reason.
+    /// This is the default: a machine without `srt` keeps running as before.
+    #[default]
     Auto,
     /// Use `srt`; refuse to launch when it does not resolve.
     Required,
@@ -277,6 +278,16 @@ impl SandboxResolution {
             .as_ref()
             .ok()
             .map(|launcher| launcher.program.clone())
+    }
+
+    /// Record for a launch path this layer does not wrap (for example terminal
+    /// handoffs). `enforced` is always false; in `Off` mode the reason is the
+    /// disabled configuration, otherwise the caller's reason.
+    pub fn uncovered_record(&self, reason: &str) -> SandboxRecord {
+        match self.config.mode {
+            SandboxMode::Off => self.unsandboxed("sandbox disabled by configuration".into()),
+            SandboxMode::Auto | SandboxMode::Required => self.unsandboxed(reason.into()),
+        }
     }
 
     /// The resolution failure, when the sandbox is not usable.
@@ -551,7 +562,12 @@ mod tests {
         assert_eq!(record.mode, SandboxMode::Auto);
         assert!(record.reason.unwrap().starts_with("srt unavailable: "));
         assert!(lease.is_none());
-        let (_, off, _) = SandboxResolution::default().wrap(spec(&dir), &dir).unwrap();
+        let off = SandboxConfig {
+            mode: SandboxMode::Off,
+            ..Default::default()
+        }
+        .resolve();
+        let (_, off, _) = off.wrap(spec(&dir), &dir).unwrap();
         assert!(!off.enforced);
         assert_eq!(
             off.reason.as_deref(),

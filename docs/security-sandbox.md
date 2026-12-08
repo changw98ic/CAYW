@@ -1,6 +1,6 @@
 # OS 沙箱（sandbox-runtime）安全说明
 
-本文说明 CAYW 可选的 OS 级沙箱：它覆盖哪些子进程、怎么配置、找不到 `srt` 时怎么处理，以及还没覆盖的地方。验证记录见 [validation/sandbox-runtime-linux-20261207.md](validation/sandbox-runtime-linux-20261207.md)。
+本文说明 CAYW 的 OS 级沙箱（默认 `auto`）：它覆盖哪些子进程、怎么配置、找不到 `srt` 时怎么处理，以及还没覆盖的地方。验证记录见 [validation/sandbox-runtime-linux-20261207.md](validation/sandbox-runtime-linux-20261207.md)。
 
 ## 用的是什么
 
@@ -14,15 +14,15 @@
 
 | 子进程启动位置 | 是否经过沙箱 | 说明 |
 | --- | --- | --- |
-| Host profile：`build.run` / `test.run` / `check.run` / `lint.run` / `format.run`（`cayw-host` → `cayw-device`） | 是（`sandbox.mode` 非 `off` 时） | 模型能触发的主要进程入口 |
-| `terminal_handoffs` 交互终端（PTY，仅 macOS） | 否 | 非 `off` 模式下与 `terminal_handoffs` 同时配置会在 Host 构造时报错，不会悄悄不加沙箱 |
+| Host profile：`build.run` / `test.run` / `check.run` / `lint.run` / `format.run`（`cayw-host` → `cayw-device`） | 是（`auto` 且找到 `srt`，或 `required`） | 模型能触发的主要进程入口 |
+| `terminal_handoffs` 交互终端（PTY，仅 macOS） | 否 | `auto`（默认）下照常可用，每次 `exec_command` 的结果和审计写明 `enforced: false` 和原因 `terminal handoffs are not covered by the OS sandbox`；只有显式 `required` 才在 Host 构造时报错 |
 | Git 读/写（`git.*`，宿主固定的 git 程序和参数） | 否 | 程序、参数和环境由宿主决定，模型不能选择；后续可单独接入 |
 | External plugin、MCP stdio、Pi 兼容 npm 扩展、visual editor 伴随进程、vision 后端 | 否 | 由用户显式安装/启用，并有各自的审批和生命周期；进程身份核对依赖原可执行文件名，包一层 `srt` 需要单独设计和验证 |
 | Runtime 自身的 `ps`/`kill`/TUI 启动等运维子进程 | 否 | 不受模型控制 |
 
 ## 配置
 
-`cayw serve --config` 读取的 headless 配置文件新增 `sandbox` 段（缺省等同 `mode: "off"`，未知字段会被拒绝，路径必须是绝对路径）：
+`cayw serve --config` 读取的 headless 配置文件的 `sandbox` 段（整段缺省或省略 `mode` 都等同 `mode: "auto"`；未知字段会被拒绝，路径必须是绝对路径）：
 
 ```json
 {
@@ -40,8 +40,8 @@
 Rust 调用方用 `HostConfig::sandbox`（`cayw_host::SandboxConfig`）设置同样的字段。
 
 - `mode`
-  - `off`（默认）：不加沙箱。每个 profile 结果仍带 `"sandbox": {"mode":"off","enforced":false,"reason":"sandbox disabled by configuration"}`。
-  - `auto`：找到 `srt` 就用；找不到时照常运行，但结果和审计记录写明 `"enforced": false` 和原因（例如 `srt unavailable: srt was not found on PATH`）。
+  - `auto`（默认）：找到 `srt` 就用；找不到时照常运行，但结果和审计记录写明 `"enforced": false` 和原因（例如 `srt unavailable: srt was not found on PATH`）。没有 `srt` 的机器（包括未安装 `srt` 的 CI）行为与之前相同，只是多一条记录。
+  - `off`：显式关闭，不加沙箱。每个 profile 结果仍带 `"sandbox": {"mode":"off","enforced":false,"reason":"sandbox disabled by configuration"}`。
   - `required`：找不到 `srt` 时拒绝启动，调用以普通失败结束（不是 `outcome_unknown`），进程不会运行。
 - `srt_program`：`srt` 的绝对路径；不填则在 CAYW 进程的 `PATH` 中查找。
 - `node_program`：`srt` 是 Node 脚本时使用的 Node；不填则在 `PATH` 中查找。Device 会清空子进程环境，所以不依赖 `#!/usr/bin/env node`。
@@ -49,10 +49,20 @@ Rust 调用方用 `HostConfig::sandbox`（`cayw_host::SandboxConfig`）设置同
 - `allowed_domains`：可访问域名，支持 `*.example.com` 和 `:port`；不允许裸 `*`。
 - `deny_read`：禁止读取的路径。
 
+## 默认 `auto` 与终端交互
+
+- 默认从 `off` 改为 `auto`。没有 `srt` 的机器上，profile 进程照常以原来的方式运行，结果里记录 `{"mode":"auto","enforced":false,"reason":"srt unavailable: …"}`，不会因为缺 `srt` 失败。
+- 终端交互（`exec_command`/`write_stdin`）不经过 `srt`。原先“沙箱模式非 `off` 且配置了 `terminal_handoffs` 就在构造时报错”的规则，如果保留，会让默认 `auto` 下已经配置终端交互的用户在打开 Host 时直接失败。现在的规则：
+  - `auto`：无论有没有 `srt`，终端交互都照常可用；每次 `exec_command` 的结果带 `"sandbox": {"mode":"auto","enforced":false,"reason":"terminal handoffs are not covered by the OS sandbox"}`，审计随调用终态保存这条记录。profile 进程在 `srt` 可用时仍被沙箱包住，不会因此失去沙箱。
+  - `required`：用户明确要求必须有沙箱，而终端交互无法被沙箱包住，所以仍然在 Host 构造时报错 `sandbox does not cover terminal handoffs; disable one of them`。
+  - `off`：不涉及。
+- 选“照常运行 + 记录”而不是报错的理由：终端交互本来就没有沙箱，`auto` 的语义是“能沙箱就沙箱，不能就如实记录”；把它变成构造失败只会让现有配置失效，并不会多出任何隔离。需要强制时用 `required`。
+
 ## 每次启动做什么
 
 1. Host 在构造时解析一次 `srt`（及 Node），并只把这个启动器加入 Device 的程序允许列表。
-2. 每次 profile 启动前，确认工作区路径仍指向 Host 持有的根目录（比较 dev/inode）；路径被改名或替换时拒绝启动，避免把写权限授予后来占用这个路径的目录。
+2. 每次 profile 启动前，取 Host 持有的根目录句柄当前的路径（Linux 读 `/proc/self/fd/<fd>`，macOS 用 `fcntl(F_GETPATH)`），并比较 dev/inode。工作区被改名时，这个路径是移动后的目录，仍是持有的根目录，沙箱照常启动并把写权限给它；持有的根目录已经没有任何名字、或当前名字属于别的目录时拒绝启动，避免把写权限授予后来占用这个路径的目录。
+   另外，沙箱会生效时先检查 profile 程序能否执行：不加沙箱时 Device 会把无法执行的程序报成已知的启动失败，前面多了 `srt`/`/usr/bin/env` 后会变成退出码 126/127 的“已完成”结果，所以先检查以保持原来的已知失败。
 3. 在系统临时目录下新建 0700 私有目录，写入 0600 的 `srt-settings.json`，另建 `tmp/` 作为子进程的 `TMPDIR`。
 4. 实际执行：`[node] srt --settings <私有设置> -- /usr/bin/env TMPDIR=<tmp> <profile 程序> <profile 参数>`。`srt` 会把 `TMPDIR` 改成自己的路径，所以在沙箱内用 `/usr/bin/env` 恢复 profile 自己的 `TMPDIR` 或私有临时目录。
 5. 写入权限只有：工作区、私有 `tmp/`、`allow_write`。网络只有 `allowed_domains`。

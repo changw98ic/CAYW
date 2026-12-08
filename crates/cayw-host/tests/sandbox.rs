@@ -155,7 +155,13 @@ async fn off_mode_records_that_no_sandbox_was_enforced() {
     let scratch = Scratch::new();
     let (host, audit) = host(
         &scratch.ws(),
-        config(SandboxConfig::default(), &[("p", shell_profile("echo ok"))]),
+        config(
+            SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            &[("p", shell_profile("echo ok"))],
+        ),
     );
     let value = run(&host, "p").await.unwrap();
     assert_eq!(value["stdout"], "ok\n");
@@ -195,6 +201,35 @@ async fn required_mode_without_srt_fails_before_launch() {
     assert!(!marker.exists());
     let records = audit.0.lock().unwrap();
     assert_eq!(records.last().unwrap()["phase"], "failed");
+}
+
+#[tokio::test]
+async fn default_mode_is_auto_and_runs_unsandboxed_with_a_record_when_srt_is_missing() {
+    let scratch = Scratch::new();
+    assert_eq!(SandboxConfig::default().mode, SandboxMode::Auto);
+    let sandbox = SandboxConfig {
+        srt_program: Some(scratch.0.join("missing-srt")),
+        ..Default::default()
+    };
+    let (host, audit) = host(
+        &scratch.ws(),
+        config(sandbox, &[("p", shell_profile("echo ok"))]),
+    );
+    let value = run(&host, "p").await.unwrap();
+    assert_eq!(value["stdout"], "ok\n");
+    assert_eq!(value["sandbox"]["mode"], "auto");
+    assert_eq!(value["sandbox"]["enforced"], false);
+    assert!(
+        value["sandbox"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("srt unavailable: srt at "),
+        "{value}"
+    );
+    assert_eq!(
+        audit.0.lock().unwrap().last().unwrap()["value"]["sandbox"],
+        value["sandbox"]
+    );
 }
 
 #[tokio::test]
@@ -281,7 +316,7 @@ async fn enforced_launch_goes_through_srt_with_workspace_only_writes_and_no_netw
 }
 
 #[tokio::test]
-async fn renamed_workspace_path_refuses_a_sandboxed_launch() {
+async fn renamed_workspace_uses_the_current_path_of_the_held_root() {
     let scratch = Scratch::new();
     let srt = fake_srt(&scratch.0);
     let sandbox = SandboxConfig {
@@ -295,18 +330,56 @@ async fn renamed_workspace_path_refuses_a_sandboxed_launch() {
     );
     fs::rename(scratch.ws(), scratch.0.join("moved")).unwrap();
     fs::create_dir(scratch.ws()).unwrap();
-    let error = run(&host, "p").await.unwrap_err();
-    assert!(!error.outcome_unknown);
+    let value = run(&host, "p").await.unwrap();
+    assert_eq!(value["exit_code"], 0, "{value}");
+    assert_eq!(value["sandbox"]["enforced"], true);
+    let allow_write = value["sandbox"]["allow_write"].as_array().unwrap();
+    let workspace = allow_write[0].as_str().unwrap();
     assert_eq!(
-        error.message,
-        "workspace path no longer names the held root; refusing sandboxed launch"
+        fs::canonicalize(workspace).unwrap(),
+        fs::canonicalize(scratch.0.join("moved")).unwrap(),
+        "{value}"
     );
+    assert!(scratch.0.join("moved/launched").exists());
     assert!(!scratch.ws().join("launched").exists());
-    assert!(!scratch.0.join("moved/launched").exists());
+    // The fake srt recorded its settings in the held (moved) directory.
+    let settings: Value =
+        serde_json::from_slice(&fs::read(scratch.0.join("moved/srt-settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings["filesystem"]["allowWrite"][0], json!(workspace));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unexecutable_profile_program_stays_a_known_failure_when_sandboxed() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let srt = fake_srt(&scratch.0);
+    let denied = scratch.ws().join("denied");
+    fs::write(&denied, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut profile = shell_profile("");
+    profile.program = denied;
+    profile.args = vec![];
+    let sandbox = SandboxConfig {
+        mode: SandboxMode::Required,
+        srt_program: Some(srt),
+        ..Default::default()
+    };
+    let (host, audit) = host(&scratch.ws(), config(sandbox, &[("p", profile)]));
+    let error = run(&host, "p").await.unwrap_err();
+    assert!(!error.outcome_unknown, "{error:?}");
+    assert!(
+        error.message.starts_with("launch process: cannot execute "),
+        "{}",
+        error.message
+    );
+    assert!(!scratch.ws().join("srt-argv").exists());
+    assert_eq!(audit.0.lock().unwrap().last().unwrap()["phase"], "failed");
 }
 
 #[test]
-fn sandbox_config_is_validated_and_terminal_handoffs_are_not_left_unsandboxed() {
+fn sandbox_config_is_validated_and_only_required_rejects_terminal_handoffs() {
     let scratch = Scratch::new();
     let invalid = config(
         SandboxConfig {
@@ -329,29 +402,143 @@ fn sandbox_config_is_validated_and_terminal_handoffs_are_not_left_unsandboxed() 
             .message
             .contains("allow_write entry must be an absolute path")
     );
-    let mut terminal = config(
-        SandboxConfig {
-            mode: SandboxMode::Auto,
-            ..Default::default()
-        },
-        &[],
-    );
-    terminal.terminal_handoffs = Some(cayw_host::TerminalConfig {
-        profiles: BTreeMap::from([("t".into(), shell_profile("true"))]),
+    let terminal = |mode: SandboxMode, srt: Option<PathBuf>| {
+        let mut config = config(
+            SandboxConfig {
+                mode,
+                srt_program: srt,
+                ..Default::default()
+            },
+            &[],
+        );
+        config.terminal_handoffs = Some(cayw_host::TerminalConfig {
+            profiles: BTreeMap::from([("t".into(), shell_profile("true"))]),
+            limits: Default::default(),
+        });
+        Host::new(
+            scratch.ws(),
+            Arc::new(Allow),
+            Arc::new(Audit::default()),
+            config,
+        )
+    };
+    let srt = fake_srt(&scratch.0);
+    let missing = scratch.0.join("missing-srt");
+    // Default Auto, with or without srt, and explicit Off keep terminal handoffs.
+    for srt in [None, Some(srt.clone()), Some(missing.clone())] {
+        terminal(SandboxConfig::default().mode, srt).unwrap();
+    }
+    terminal(SandboxMode::Off, Some(srt.clone())).unwrap();
+    // Only the explicit demand for an enforced sandbox rejects them.
+    for srt in [Some(srt), Some(missing)] {
+        let error = terminal(SandboxMode::Required, srt).err().unwrap();
+        assert_eq!(
+            error.message,
+            "sandbox does not cover terminal handoffs; disable one of them"
+        );
+    }
+}
+
+fn terminal_profile() -> Profile {
+    Profile {
+        io: cayw_device::ProcessIo::Pipes,
+        ..shell_profile("true")
+    }
+}
+
+async fn exec_terminal(host: &Host) -> Result<Value, CapabilityError> {
+    host.call(
+        "exec_command",
+        json!({"profile": "t"}),
+        CancellationToken::new(),
+    )
+    .await
+}
+
+async fn wait_terminal(host: &Host, started: &Value) {
+    let waited = host
+        .call(
+            "write_stdin",
+            json!({
+                "session_id": started["session_id"].clone(),
+                "action": "wait",
+                "request_id": "wait-exit",
+                "wait_ms": 10_000,
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited["status"]["state"], "exited", "{waited}");
+}
+
+fn terminal_config(sandbox: SandboxConfig) -> HostConfig {
+    let mut config = config(sandbox, &[]);
+    config.terminal_handoffs = Some(cayw_host::TerminalConfig {
+        profiles: BTreeMap::from([("t".into(), terminal_profile())]),
         limits: Default::default(),
     });
-    let error = Host::new(
-        scratch.ws(),
-        Arc::new(Allow),
-        Arc::new(Audit::default()),
-        terminal,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(
-        error.message,
-        "sandbox does not cover terminal handoffs; disable one of them"
+    config
+}
+
+#[tokio::test]
+async fn auto_with_srt_keeps_terminal_handoffs_and_audits_them_as_not_sandboxed() {
+    let scratch = Scratch::new();
+    let srt = fake_srt(&scratch.0);
+    let (host, audit) = host(
+        &scratch.ws(),
+        terminal_config(SandboxConfig {
+            mode: SandboxMode::Auto,
+            srt_program: Some(srt),
+            ..Default::default()
+        }),
     );
+    let value = exec_terminal(&host).await.unwrap();
+    assert!(
+        value["session_id"].as_str().unwrap().starts_with("term-"),
+        "{value}"
+    );
+    assert_eq!(
+        value["sandbox"],
+        json!({
+            "mode": "auto",
+            "enforced": false,
+            "reason": "terminal handoffs are not covered by the OS sandbox",
+        })
+    );
+    {
+        let records = audit.0.lock().unwrap();
+        let settled = records
+            .iter()
+            .find(|record| record["phase"] == "succeeded")
+            .expect("exec_command settled");
+        assert_eq!(settled["value"]["sandbox"], value["sandbox"]);
+    }
+    wait_terminal(&host, &value).await;
+    host.drain_processes().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_without_srt_keeps_terminal_handoffs_and_records_them_as_not_sandboxed() {
+    let scratch = Scratch::new();
+    let (host, _) = host(
+        &scratch.ws(),
+        terminal_config(SandboxConfig {
+            srt_program: Some(scratch.0.join("missing-srt")),
+            ..Default::default()
+        }),
+    );
+    let value = exec_terminal(&host).await.unwrap();
+    assert_eq!(
+        value["sandbox"],
+        json!({
+            "mode": "auto",
+            "enforced": false,
+            "reason": "terminal handoffs are not covered by the OS sandbox",
+        })
+    );
+    wait_terminal(&host, &value).await;
+    host.drain_processes().await.unwrap();
 }
 
 /// Real `srt` from PATH, or `None` when this machine has none.

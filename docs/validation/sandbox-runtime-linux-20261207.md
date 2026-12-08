@@ -44,3 +44,14 @@
 - Ubuntu CI：CI 未安装 `srt`、bubblewrap、socat，`real_srt_*` 测试会打印未运行原因后返回；设置 `CAYW_REQUIRE_SRT_TESTS=1` 可让缺少 `srt` 变成失败。本次没有修改 `.github/workflows/ci.yml`。
 - Git、`terminal_handoffs`、External plugin、MCP stdio 等启动路径没有接入沙箱，见 [安全说明](../security-sandbox.md)。
 - 没有使用真实模型调用。
+
+## 追加：默认模式改为 `auto`（同一分支，未提交前记录）
+
+- 改动：`SandboxMode` 默认值改为 `Auto`；headless 配置 `sandbox` 段缺省或省略 `mode` 时也是 `auto`；显式 `"mode": "off"` 关闭。
+- 终端交互：`auto` 下（无论有没有 `srt`）照常可用，每次 `exec_command` 结果和审计记录 `enforced: false` 及原因 `terminal handoffs are not covered by the OS sandbox`；只有 `required` 在构造 Host 时报错。
+- 默认 `auto` 暴露的两个问题及修正：
+  - 工作区被改名后，原先按打开时的路径名核对会拒绝沙箱启动。现在改用持有的根目录句柄当前的路径（Linux `/proc/self/fd`，macOS `F_GETPATH`），再比较 dev/inode。
+  - 前面多了 `srt`/`/usr/bin/env` 后，无法执行的 profile 程序会变成退出码 126 的“已完成”结果，而不是已知的启动失败。现在沙箱会生效时先检查程序能否执行。
+- 本机装了 `srt` 0.0.83（`~/.local/bin`）。全量测试分两种 PATH：
+  - PATH 不含 `srt`（模拟没有 `srt` 的 CI）：`cargo test --workspace --locked --no-fail-fast`，3029 passed，2 failed，9 ignored。失败的是 `context_memory_work_followup::full_chain_…` 和 `cayw-workspace::limits_fail_before_user_changes_…`；两者单独重跑通过，且在未修改的 `dev`（71cd856）上用新 HOME 也能复现失败，属于原有的不稳定。
+  - PATH 含 `srt`：3001 passed，30 failed，9 ignored。除 `request_quota::trusted_runtime_limit_adjustment_…`（原有，残留 HOME 状态导致）外，其余集中在 `process_cleanup`、`request_processes`、`authority_process_recovery`、`ipc_process_cleanup`：测试 fixture 会把 `leader.pid` 等标记写到工作区之外的临时目录，被沙箱拦住（手工验证：沙箱内写工作区外的父目录报 Read-only file system）。这是默认 `auto` 在装有 `srt` 的机器上的真实行为变化，本 PR 没有放宽沙箱，也没有改这些测试。

@@ -49,7 +49,8 @@ pub struct HeadlessConfig {
     sandbox: Option<SandboxSection>,
 }
 
-/// `sandbox` section. Absent means `mode: "off"`; paths must be absolute.
+/// `sandbox` section. Absent, or without `mode`, means `mode: "auto"`; paths
+/// must be absolute. Write `"mode": "off"` to opt out of the sandbox.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SandboxSection {
@@ -64,8 +65,8 @@ struct SandboxSection {
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SandboxModeName {
-    #[default]
     Off,
+    #[default]
     Auto,
     Required,
 }

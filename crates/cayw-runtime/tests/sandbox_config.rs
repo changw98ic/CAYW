@@ -13,10 +13,14 @@ fn load(value: serde_json::Value) -> Result<cayw_runtime::RuntimeConfig, String>
 }
 
 #[test]
-fn absent_sandbox_section_keeps_the_sandbox_off() {
+fn absent_sandbox_section_defaults_to_auto_and_off_is_an_explicit_opt_out() {
     let config = load(json!({})).unwrap();
     assert_eq!(config.host.sandbox, cayw_host::SandboxConfig::default());
-    assert_eq!(config.host.sandbox.mode, cayw_host::SandboxMode::Off);
+    assert_eq!(config.host.sandbox.mode, cayw_host::SandboxMode::Auto);
+    let empty = load(json!({"sandbox": {}})).unwrap();
+    assert_eq!(empty.host.sandbox.mode, cayw_host::SandboxMode::Auto);
+    let off = load(json!({"sandbox": {"mode": "off"}})).unwrap();
+    assert_eq!(off.host.sandbox.mode, cayw_host::SandboxMode::Off);
 }
 
 #[test]
