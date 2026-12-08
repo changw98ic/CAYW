@@ -28,7 +28,7 @@ pub use cayw_device::{
     DeviceError, DirectoryProcessSpec, ProcessIdentity, ProcessIo, ProcessObserver, ProcessResult,
     ProcessRunner, ProcessSpec, TerminationReason,
 };
-pub use cayw_device::{SandboxConfig, SandboxMode};
+pub use cayw_device::{SandboxConfig, SandboxMode, default_tool_cache_dirs};
 pub use process::runner;
 use serde::Serialize;
 use serde_json::Value;

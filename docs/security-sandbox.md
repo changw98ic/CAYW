@@ -31,6 +31,7 @@
     "srt_program": "/usr/local/bin/srt",
     "node_program": "/usr/local/bin/node",
     "allow_write": ["/var/tmp/cayw-cache"],
+    "default_tool_caches": true,
     "allowed_domains": ["crates.io", "*.crates.io", "static.crates.io"],
     "deny_read": ["/Users/me/.ssh", "/Users/me/.aws"]
   }
@@ -45,7 +46,8 @@ Rust 调用方用 `HostConfig::sandbox`（`cayw_host::SandboxConfig`）设置同
   - `required`：找不到 `srt` 时拒绝启动，调用以普通失败结束（不是 `outcome_unknown`），进程不会运行。
 - `srt_program`：`srt` 的绝对路径；不填则在 CAYW 进程的 `PATH` 中查找。
 - `node_program`：`srt` 是 Node 脚本时使用的 Node；不填则在 `PATH` 中查找。Device 会清空子进程环境，所以不依赖 `#!/usr/bin/env node`。
-- `allow_write`：工作区和私有临时目录之外的额外可写路径，不能是 `/`。
+- `allow_write`：工作区和私有临时目录之外的额外可写路径，不能是 `/`。它是在默认工具链缓存目录**之外追加**的。
+- `default_tool_caches`：默认 `true`，额外放行当前用户常见工具链的缓存目录；写 `false` 关闭默认放行，只剩工作区、私有临时目录和 `allow_write`。
 - `allowed_domains`：可访问域名，支持 `*.example.com` 和 `:port`；不允许裸 `*`。
 - `deny_read`：禁止读取的路径。
 
@@ -65,7 +67,26 @@ Rust 调用方用 `HostConfig::sandbox`（`cayw_host::SandboxConfig`）设置同
    另外，沙箱会生效时先检查 profile 程序能否执行：不加沙箱时 Device 会把无法执行的程序报成已知的启动失败，前面多了 `srt`/`/usr/bin/env` 后会变成退出码 126/127 的“已完成”结果，所以先检查以保持原来的已知失败。
 3. 在系统临时目录下新建 0700 私有目录，写入 0600 的 `srt-settings.json`，另建 `tmp/` 作为子进程的 `TMPDIR`。
 4. 实际执行：`[node] srt --settings <私有设置> -- /usr/bin/env TMPDIR=<tmp> <profile 程序> <profile 参数>`。`srt` 会把 `TMPDIR` 改成自己的路径，所以在沙箱内用 `/usr/bin/env` 恢复 profile 自己的 `TMPDIR` 或私有临时目录。
-5. 写入权限只有：工作区、私有 `tmp/`、`allow_write`。网络只有 `allowed_domains`。
+5. 写入权限只有：工作区、私有 `tmp/`、默认工具链缓存目录（`default_tool_caches` 为 `true` 时）、`allow_write`。网络只有 `allowed_domains`。
+
+## 默认放行的工具链缓存目录
+
+`default_tool_caches` 默认为 `true`。目录按 CAYW 进程自己的环境解析（Device 会清空子进程环境，所以沙箱内的工具找到的缓存就是宿主用户的缓存）。只放行这些缓存目录本身，不放行 `$HOME`、`~/.cache` 或 `~/Library/Caches` 整体。
+
+| 工具 | 目录 |
+| --- | --- |
+| Cargo | `$CARGO_HOME`，否则 `~/.cargo`（含 registry、git） |
+| rustup | `$RUSTUP_HOME`，否则 `~/.rustup` |
+| npm | `$npm_config_cache`，否则 `~/.npm` |
+| pnpm 缓存 | Linux `$XDG_CACHE_HOME/pnpm` 或 `~/.cache/pnpm`；macOS `~/Library/Caches/pnpm` |
+| pnpm store | Linux `$XDG_DATA_HOME/pnpm/store` 或 `~/.local/share/pnpm/store`；macOS `~/Library/pnpm`；另加 `$PNPM_HOME` |
+| Yarn | `$YARN_CACHE_FOLDER`；否则 Linux `$XDG_CACHE_HOME/yarn` 或 `~/.cache/yarn`；macOS `~/Library/Caches/Yarn` |
+| Bun | `$BUN_INSTALL_CACHE_DIR`，否则 `$BUN_INSTALL/install/cache`，否则 `~/.bun/install/cache` |
+
+- 相对路径的环境变量值会被忽略。等于 `$HOME` 或 `/` 的值不会被放行。
+- 目录不存在时不会报错：`srt` 会跳过不存在的可写路径（Linux 上已核对 `srt` 0.0.83 的实现）。不过沙箱不会替工具创建缓存目录，如果它的上级目录不可写，工具第一次创建缓存仍会失败。
+- 每次启动的 `sandbox.allow_write` 记录会列出实际放行的全部路径（工作区、私有临时目录、默认缓存、用户追加的路径）。
+- 已知限制：Linux 上 `srt` 用 bubblewrap 的 `--unshare-pid` 并挂载新的 `/proc`，沙箱内进程看到的 PID 是命名空间内的 PID（例如 2、3）。需要从沙箱外按 PID 识别进程的场景（例如测试 fixture 把自身 PID 写进标记文件）会拿到命名空间内的 PID。macOS Seatbelt 不涉及 PID 命名空间。
 6. 进程结束后删除私有目录；结果 JSON 的 `sandbox` 字段记录模式、是否生效、`srt` 路径、可写路径、放行域名和禁读路径，并随调用终态进入审计。
 
 ## 残余风险

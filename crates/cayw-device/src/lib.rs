@@ -46,6 +46,7 @@ pub use process::{
 };
 pub use sandbox::{
     SandboxConfig, SandboxError, SandboxLease, SandboxMode, SandboxRecord, SandboxResolution,
+    default_tool_cache_dirs,
 };
 pub use scheduler::{
     ResourceLimits, ResourcePermit, ResourceRequest, ResourceScheduler, ResourceUsage, SessionId,

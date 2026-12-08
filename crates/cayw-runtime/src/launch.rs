@@ -60,6 +60,12 @@ struct SandboxSection {
     allow_write: Vec<PathBuf>,
     allowed_domains: Vec<String>,
     deny_read: Vec<PathBuf>,
+    #[serde(default = "default_true")]
+    default_tool_caches: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -84,6 +90,7 @@ impl From<SandboxSection> for cayw_host::SandboxConfig {
             allow_write: section.allow_write,
             allowed_domains: section.allowed_domains,
             deny_read: section.deny_read,
+            default_tool_caches: section.default_tool_caches,
         }
     }
 }

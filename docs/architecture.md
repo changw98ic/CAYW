@@ -272,7 +272,7 @@ Luau 是当前优先方向，已有运行时；Monty 只作可选同契约比较
 
 受控 `exec_command` / `write_stdin` 与交互会话可以服务项目构建、测试和其他已授权需求，但必须绑定 Host 选择的程序/参数/环境、工作区、Device 进程归属与 `terminal_handoffs` 等生命周期约束。默认禁用的是无约束 Bash/Shell/Node/Python 或任意进程旁路，不是禁止使用正常项目工具链。不能让命令文本或模型字段替代宿主授权。
 
-profile 进程（`build/test/check/lint/format.run`）默认使用 `auto` 模式的 OS 沙箱：`HostConfig::sandbox` / 配置文件 `sandbox` 段，直接调用 Anthropic 开源的 `srt`（macOS Seatbelt、Linux bubblewrap）。只允许写工作区、每次启动的私有临时目录和显式配置的路径，网络默认关闭、按域名白名单放行。`required` 找不到 `srt` 时拒绝启动；`auto` 找不到时照常运行但在结果与审计中写明 `enforced: false` 和原因；每个 profile 结果都带 `sandbox` 记录。Git、终端交互、plugin、MCP 等其他启动路径尚未接入。终端交互（`terminal_handoffs`）在默认 `auto` 下照常可用，每次 `exec_command` 结果与审计记录 `enforced: false` 和“终端交互不在 OS 沙箱覆盖范围”的原因；只有显式 `required` 才拒绝与 `terminal_handoffs` 同时配置。边界、配置和残余风险见[OS 沙箱安全说明](security-sandbox.md)。当前支持与限制参见 [Host](../crates/cayw-host/README.md)、[Workspace](../crates/cayw-workspace/README.md)及[交互进程验证](validation/device-interactive-process.md)。
+profile 进程（`build/test/check/lint/format.run`）默认使用 `auto` 模式的 OS 沙箱：`HostConfig::sandbox` / 配置文件 `sandbox` 段，直接调用 Anthropic 开源的 `srt`（macOS Seatbelt、Linux bubblewrap）。只允许写工作区、每次启动的私有临时目录、默认放行的工具链缓存目录（Cargo、rustup、npm、pnpm、Yarn、Bun，可用 `default_tool_caches: false` 关闭）和显式配置的 `allow_write` 路径，网络默认关闭、按域名白名单放行。`required` 找不到 `srt` 时拒绝启动；`auto` 找不到时照常运行但在结果与审计中写明 `enforced: false` 和原因；每个 profile 结果都带 `sandbox` 记录。Git、终端交互、plugin、MCP 等其他启动路径尚未接入。终端交互（`terminal_handoffs`）在默认 `auto` 下照常可用，每次 `exec_command` 结果与审计记录 `enforced: false` 和“终端交互不在 OS 沙箱覆盖范围”的原因；只有显式 `required` 才拒绝与 `terminal_handoffs` 同时配置。边界、配置和残余风险见[OS 沙箱安全说明](security-sandbox.md)。当前支持与限制参见 [Host](../crates/cayw-host/README.md)、[Workspace](../crates/cayw-workspace/README.md)及[交互进程验证](validation/device-interactive-process.md)。
 
 ## 权限申请、审批、取消与预算
 

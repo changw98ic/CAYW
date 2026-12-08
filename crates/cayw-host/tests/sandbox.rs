@@ -285,8 +285,14 @@ async fn enforced_launch_goes_through_srt_with_workspace_only_writes_and_no_netw
     assert_eq!(value["sandbox"]["srt"], json!(srt.to_string_lossy()));
     assert_eq!(value["sandbox"]["allowed_domains"], json!([]));
     let allow_write = value["sandbox"]["allow_write"].as_array().unwrap().clone();
-    assert_eq!(allow_write.len(), 2);
+    // Workspace, private temp directory, then the default toolchain caches.
+    let caches: Vec<Value> = cayw_host::default_tool_cache_dirs()
+        .iter()
+        .map(|path| json!(path.to_string_lossy()))
+        .collect();
+    assert_eq!(allow_write.len(), 2 + caches.len());
     assert_eq!(allow_write[0], json!(scratch.ws().to_string_lossy()));
+    assert_eq!(&allow_write[2..], &caches[..]);
     let tmp = allow_write[1].as_str().unwrap().to_string();
     assert_eq!(value["stdout"], format!("tmp={tmp}\n"));
     // The lease is removed once the process has finished.

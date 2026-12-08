@@ -31,6 +31,15 @@ fn settings(root: &Path) -> RuntimeConfig {
         max_run_time: Some(Duration::from_secs(90)),
         ..Default::default()
     };
+    // These tests identify fixture processes by the PID the fixture writes to a
+    // marker file and then look that PID up from the test process (ps, /proc,
+    // durable identity rows). On Linux `srt` puts the sandboxed command in a new
+    // PID namespace with its own /proc, so the marker would hold a
+    // namespace-local PID (2, 3, ...) that names nothing on the host. The
+    // fixtures also write their markers next to the workspace, outside it.
+    // Process cleanup/identity is what these tests check, so they opt out of
+    // the OS sandbox explicitly instead of weakening those checks.
+    config.host.sandbox.mode = cayw_host::SandboxMode::Off;
     config.codemode.timeout = Some(Duration::from_secs(60));
     config.host.call_timeout = Some(Duration::from_secs(60));
     config.host.profiles.insert(
@@ -1393,6 +1402,15 @@ fn chain_settings(
         max_run_time: Some(Duration::from_secs(90)),
         ..Default::default()
     };
+    // These tests identify fixture processes by the PID the fixture writes to a
+    // marker file and then look that PID up from the test process (ps, /proc,
+    // durable identity rows). On Linux `srt` puts the sandboxed command in a new
+    // PID namespace with its own /proc, so the marker would hold a
+    // namespace-local PID (2, 3, ...) that names nothing on the host. The
+    // fixtures also write their markers next to the workspace, outside it.
+    // Process cleanup/identity is what these tests check, so they opt out of
+    // the OS sandbox explicitly instead of weakening those checks.
+    config.host.sandbox.mode = cayw_host::SandboxMode::Off;
     config.codemode.timeout = Some(Duration::from_secs(60));
     config.host.call_timeout = Some(Duration::from_secs(60));
     let mut args = vec![

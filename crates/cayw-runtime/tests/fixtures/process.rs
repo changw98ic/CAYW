@@ -147,6 +147,11 @@ fn main() {
                 };
                 config.codemode.timeout = Some(Duration::from_secs(60));
                 config.host.call_timeout = Some(Duration::from_secs(60));
+                // The host-side test matches the PIDs the tree fixture writes to
+                // its markers against host PIDs. On Linux `srt` puts sandboxed
+                // commands in a new PID namespace, so opt this fixture runtime
+                // out of the OS sandbox explicitly.
+                config.host.sandbox.mode = cayw_host::SandboxMode::Off;
                 config.host.profiles.insert(
                     "tree".into(),
                     cayw_host::Profile {
@@ -206,6 +211,11 @@ fn main() {
                 };
                 config.codemode.timeout = Some(Duration::from_secs(60));
                 config.host.call_timeout = Some(Duration::from_secs(60));
+                // The host-side test matches the PIDs the tree fixture writes to
+                // its markers against host PIDs. On Linux `srt` puts sandboxed
+                // commands in a new PID namespace, so opt this fixture runtime
+                // out of the OS sandbox explicitly.
+                config.host.sandbox.mode = cayw_host::SandboxMode::Off;
                 config.host.profiles.insert(
                     "chain".into(),
                     cayw_host::Profile {

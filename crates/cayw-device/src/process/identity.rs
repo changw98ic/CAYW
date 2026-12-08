@@ -216,8 +216,20 @@ pub(super) mod linux {
         }
         let parent_pid =
             u32::try_from(number(fields.get(1).ok_or_else(invalid)?)?).map_err(|_| invalid())?;
-        let process_group =
-            u32::try_from(number(fields.get(2).ok_or_else(invalid)?)?).map_err(|_| invalid())?;
+        let group_field = *fields.get(2).ok_or_else(invalid)?;
+        // Linux reads ppid/pgrp under lock_task_sighand(); once release_task()
+        // has detached the sighand of a reaped task whose /proc/<pid>/stat was
+        // already open, pgrp (and session) print as the kernel's initial -1 and
+        // ppid as 0, with state X (dead). Observed here on Linux 6.12. That
+        // record is a valid "has exited" observation, not a malformed
+        // identity: keep the startup time and record the group as unknown (0).
+        // A -1 group in any other state stays invalid.
+        let detached_dead = group_field == b"-1" && matches!(state[0], b'Z' | b'X' | b'x');
+        let process_group = if detached_dead {
+            0
+        } else {
+            u32::try_from(number(group_field)?).map_err(|_| invalid())?
+        };
         let started = number(fields.get(19).ok_or_else(invalid)?)?;
         if ticks_per_second == 0 || ticks_per_second > 1_000_000 {
             return Err(invalid());
@@ -228,7 +240,7 @@ pub(super) mod linux {
             u128::from(started % ticks_per_second) * 1_000_000 / u128::from(ticks_per_second),
         )
         .map_err(|_| invalid())?;
-        if process_group == 0 || started_seconds == 0 {
+        if (process_group == 0 && !detached_dead) || started_seconds == 0 {
             return Err(invalid());
         }
         Ok((
@@ -314,6 +326,23 @@ mod linux_tests {
             assert_ne!(error.raw_os_error(), Some(libc::ESRCH), "{error}");
         }
         assert!(linux::parse(8, &stat(8, "x", 'S', 1, 8, 500), 0).is_err());
+    }
+
+    #[test]
+    fn a_reaped_task_with_detached_sighand_reads_as_exited_not_malformed() {
+        // release_task() detaches sighand while an already opened
+        // /proc/<pid>/stat can still be read; pgrp and session are then -1.
+        let raw = b"8 (x) X 0 -1 -1 0 -1 4227148 28 0 0 0 0 0 0 0 20 0 0 0 500 1 2 3\n".to_vec();
+        let (identity, observed) = linux::parse(8, &raw, 100).unwrap();
+        assert_eq!(observed, b'X');
+        assert_eq!(identity.process_group, 0);
+        assert_eq!(identity.parent_pid, 0);
+        assert_eq!(identity.started_seconds, 5);
+        // The same -1 group in a live or zombie-less live state is malformed.
+        for state in ['S', 'R', 'D', 'T'] {
+            let raw = format!("8 (x) {state} 1 -1 -1 0 -1 0 0 0 0 0 0 0 0 0 20 0 0 0 500 1\n");
+            assert!(linux::parse(8, raw.as_bytes(), 100).is_err(), "{state}");
+        }
     }
 
     trait ReplacePid {

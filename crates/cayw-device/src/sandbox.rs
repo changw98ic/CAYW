@@ -52,7 +52,7 @@ impl SandboxMode {
 }
 
 /// Host-owned sandbox policy. Paths must be absolute.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxConfig {
     pub mode: SandboxMode,
     /// Absolute path to `srt`. `None` searches the host process `PATH`.
@@ -66,6 +66,25 @@ pub struct SandboxConfig {
     pub allowed_domains: Vec<String>,
     /// Paths the sandboxed process may not read.
     pub deny_read: Vec<PathBuf>,
+    /// Also allow writes to the common toolchain cache directories (Cargo,
+    /// rustup, npm, pnpm, Yarn, Bun) of the host user. On by default; `false`
+    /// keeps writes to the workspace, the private temp directory and
+    /// `allow_write` only. See [`default_tool_cache_dirs`].
+    pub default_tool_caches: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::default(),
+            srt_program: None,
+            node_program: None,
+            allow_write: Vec::new(),
+            allowed_domains: Vec::new(),
+            deny_read: Vec::new(),
+            default_tool_caches: true,
+        }
+    }
 }
 
 /// Why a sandbox configuration or launch was refused.
@@ -346,6 +365,13 @@ impl SandboxResolution {
         let lease = create_lease()?;
         let temp = lease.temp_dir();
         let mut allow_write = vec![workspace.to_path_buf(), temp.clone()];
+        if self.config.default_tool_caches {
+            for path in default_tool_cache_dirs() {
+                if !allow_write.contains(&path) {
+                    allow_write.push(path);
+                }
+            }
+        }
         for path in &self.config.allow_write {
             if !allow_write.contains(path) {
                 allow_write.push(path.clone());
@@ -396,6 +422,84 @@ impl SandboxResolution {
 
 /// Present on both macOS and Linux; runs inside the sandbox.
 pub const ENV_PROGRAM: &str = "/usr/bin/env";
+
+/// Toolchain cache directories allowed for writing by default, resolved from
+/// the environment of the CAYW process (the child environment is cleared, so a
+/// sandboxed tool finds its cache where the host user keeps it).
+///
+/// Only the cache directories themselves are listed, never `$HOME`, `~/.cache`
+/// or `~/Library/Caches` as a whole. A directory that does not exist is still
+/// listed: `srt` skips missing write paths, and the tool may create it later
+/// only if its parent is writable, which is not granted here.
+///
+/// | tool | directories |
+/// | --- | --- |
+/// | Cargo | `$CARGO_HOME` or `~/.cargo` (registry, git) |
+/// | rustup | `$RUSTUP_HOME` or `~/.rustup` |
+/// | npm | `$npm_config_cache` or `~/.npm` |
+/// | pnpm | Linux `$XDG_CACHE_HOME/pnpm`, macOS `~/Library/Caches/pnpm`; store `$XDG_DATA_HOME/pnpm` or `~/.local/share/pnpm` (Linux), `~/Library/pnpm` (macOS); `$PNPM_HOME` |
+/// | Yarn | Linux `$XDG_CACHE_HOME/yarn`, macOS `~/Library/Caches/Yarn` |
+/// | Bun | `$BUN_INSTALL_CACHE_DIR` or `$BUN_INSTALL/install/cache` or `~/.bun/install/cache` |
+pub fn default_tool_cache_dirs() -> Vec<PathBuf> {
+    default_tool_cache_dirs_from(|name| std::env::var_os(name).map(PathBuf::from))
+}
+
+fn default_tool_cache_dirs_from(var: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let absolute = |path: PathBuf| path.is_absolute().then_some(path);
+    let env_path = |name: &str| var(name).and_then(absolute);
+    let home = env_path("HOME");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |path: Option<PathBuf>| {
+        if let Some(path) = path
+            && path.is_absolute()
+            && path != Path::new("/")
+            && home.as_deref() != Some(path.as_path())
+            && !dirs.contains(&path)
+        {
+            dirs.push(path);
+        }
+    };
+    let under_home = |suffix: &str| home.as_ref().map(|home| home.join(suffix));
+    let macos = cfg!(target_os = "macos");
+    let xdg_cache = env_path("XDG_CACHE_HOME").or_else(|| {
+        if macos {
+            under_home("Library/Caches")
+        } else {
+            under_home(".cache")
+        }
+    });
+    let xdg_data = env_path("XDG_DATA_HOME").or_else(|| {
+        if macos {
+            under_home("Library")
+        } else {
+            under_home(".local/share")
+        }
+    });
+
+    push(env_path("CARGO_HOME").or_else(|| under_home(".cargo")));
+    push(env_path("RUSTUP_HOME").or_else(|| under_home(".rustup")));
+    push(env_path("npm_config_cache").or_else(|| under_home(".npm")));
+    push(xdg_cache.as_ref().map(|cache| cache.join("pnpm")));
+    push(xdg_data.as_ref().map(|data| {
+        if macos {
+            data.join("pnpm")
+        } else {
+            data.join("pnpm/store")
+        }
+    }));
+    push(env_path("PNPM_HOME"));
+    push(env_path("YARN_CACHE_FOLDER").or_else(|| {
+        xdg_cache
+            .as_ref()
+            .map(|cache| cache.join(if macos { "Yarn" } else { "yarn" }))
+    }));
+    push(
+        env_path("BUN_INSTALL_CACHE_DIR")
+            .or_else(|| env_path("BUN_INSTALL").map(|bun| bun.join("install/cache")))
+            .or_else(|| under_home(".bun/install/cache")),
+    );
+    dirs
+}
 
 fn create_lease() -> Result<SandboxLease, SandboxError> {
     let base = fs::canonicalize(std::env::temp_dir())
@@ -631,6 +735,7 @@ mod tests {
             allowed_domains: vec!["example.com".into()],
             allow_write: vec!["/var/tmp/cayw-extra".into()],
             deny_read: vec!["/home/someone/.ssh".into()],
+            default_tool_caches: false,
             ..Default::default()
         }
         .resolve();
@@ -709,6 +814,122 @@ mod tests {
             resolution.wrap(spec(&dir), Path::new("relative")),
             Err(SandboxError::Prepare(_))
         ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<PathBuf> {
+        let map: BTreeMap<String, PathBuf> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), PathBuf::from(value)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn default_tool_caches_cover_toolchain_caches_but_never_home_or_the_cache_root() {
+        let linux = default_tool_cache_dirs_from(env_map(&[("HOME", "/home/u")]));
+        let expect: Vec<PathBuf> = if cfg!(target_os = "macos") {
+            vec![
+                "/home/u/.cargo",
+                "/home/u/.rustup",
+                "/home/u/.npm",
+                "/home/u/Library/Caches/pnpm",
+                "/home/u/Library/pnpm",
+                "/home/u/Library/Caches/Yarn",
+                "/home/u/.bun/install/cache",
+            ]
+        } else {
+            vec![
+                "/home/u/.cargo",
+                "/home/u/.rustup",
+                "/home/u/.npm",
+                "/home/u/.cache/pnpm",
+                "/home/u/.local/share/pnpm/store",
+                "/home/u/.cache/yarn",
+                "/home/u/.bun/install/cache",
+            ]
+        }
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(linux, expect);
+        for forbidden in ["/home/u", "/home/u/.cache", "/home/u/Library/Caches", "/"] {
+            assert!(!linux.contains(&PathBuf::from(forbidden)), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn toolchain_environment_variables_replace_the_default_cache_locations() {
+        let dirs = default_tool_cache_dirs_from(env_map(&[
+            ("HOME", "/home/u"),
+            ("CARGO_HOME", "/srv/cargo"),
+            ("RUSTUP_HOME", "/srv/rustup"),
+            ("npm_config_cache", "/srv/npm-cache"),
+            ("PNPM_HOME", "/srv/pnpm"),
+            ("BUN_INSTALL", "/srv/bun"),
+            ("XDG_CACHE_HOME", "/srv/cache"),
+            // Relative values are ignored rather than turned into relative grants.
+            ("BUN_INSTALL_CACHE_DIR", "relative/cache"),
+        ]));
+        for expected in [
+            "/srv/cargo",
+            "/srv/rustup",
+            "/srv/npm-cache",
+            "/srv/pnpm",
+            "/srv/bun/install/cache",
+            "/srv/cache/pnpm",
+        ] {
+            assert!(
+                dirs.contains(&PathBuf::from(expected)),
+                "{expected}: {dirs:?}"
+            );
+        }
+        for absent in ["/home/u/.cargo", "/home/u/.rustup", "/home/u/.npm"] {
+            assert!(!dirs.contains(&PathBuf::from(absent)), "{absent}: {dirs:?}");
+        }
+        assert!(dirs.iter().all(|dir| dir.is_absolute()), "{dirs:?}");
+        // No HOME and no overrides: nothing is granted.
+        assert!(default_tool_cache_dirs_from(env_map(&[])).is_empty());
+        // A cache variable pointing at HOME itself does not grant all of HOME.
+        let home = default_tool_cache_dirs_from(env_map(&[
+            ("HOME", "/home/u"),
+            ("CARGO_HOME", "/home/u"),
+        ]));
+        assert!(!home.contains(&PathBuf::from("/home/u")));
+    }
+
+    #[test]
+    fn wrap_adds_default_tool_caches_before_configured_allow_write() {
+        let dir = scratch("caches");
+        let srt = fake_srt(&dir, "#!/bin/sh");
+        let workspace = dir.join("ws");
+        fs::create_dir(&workspace).unwrap();
+        let resolution = SandboxConfig {
+            mode: SandboxMode::Required,
+            srt_program: Some(srt),
+            allow_write: vec!["/var/tmp/cayw-extra".into()],
+            ..Default::default()
+        }
+        .resolve();
+        let (_, record, lease) = resolution.wrap(spec(&workspace), &workspace).unwrap();
+        let lease = lease.unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(lease.settings_path()).unwrap()).unwrap();
+        let allowed: Vec<PathBuf> = settings["filesystem"]["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| PathBuf::from(value.as_str().unwrap()))
+            .collect();
+        assert_eq!(allowed, record.allow_write);
+        assert_eq!(allowed[0], workspace);
+        assert_eq!(allowed[1], lease.temp_dir());
+        let caches = default_tool_cache_dirs();
+        assert_eq!(&allowed[2..2 + caches.len()], &caches[..]);
+        assert_eq!(
+            allowed.last().unwrap(),
+            &PathBuf::from("/var/tmp/cayw-extra")
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

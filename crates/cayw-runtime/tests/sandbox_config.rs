@@ -43,6 +43,7 @@ fn sandbox_section_maps_every_field() {
             allow_write: vec![PathBuf::from("/var/tmp/cayw-cache")],
             allowed_domains: vec!["crates.io".into(), "*.crates.io".into()],
             deny_read: vec![PathBuf::from("/home/me/.ssh")],
+            default_tool_caches: true,
         }
     );
     let auto = load(json!({"sandbox": {"mode": "auto"}})).unwrap();
@@ -63,4 +64,19 @@ fn invalid_sandbox_sections_are_rejected() {
         };
         assert!(error.contains("headless configuration"), "{error}");
     }
+}
+
+#[test]
+fn default_tool_caches_are_on_unless_the_section_turns_them_off() {
+    assert!(load(json!({})).unwrap().host.sandbox.default_tool_caches);
+    assert!(
+        load(json!({"sandbox": {"mode": "auto"}}))
+            .unwrap()
+            .host
+            .sandbox
+            .default_tool_caches
+    );
+    let off = load(json!({"sandbox": {"default_tool_caches": false}})).unwrap();
+    assert!(!off.host.sandbox.default_tool_caches);
+    assert_eq!(off.host.sandbox.mode, cayw_host::SandboxMode::Auto);
 }
