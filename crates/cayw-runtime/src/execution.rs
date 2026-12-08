@@ -474,7 +474,7 @@ struct ActiveGuard {
     inner: Arc<Inner>,
     session: String,
     task: TaskLease,
-    _ownership: std::fs::File,
+    _ownership: crate::coordination::FileLock,
 }
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
@@ -964,7 +964,7 @@ async fn launch_worker(
     inner: Arc<Inner>,
     task: TaskRecord,
     lease: TaskLease,
-    ownership: std::fs::File,
+    ownership: crate::coordination::FileLock,
     child: CancellationToken,
     flags: RunFlags,
     scope: Option<Arc<crate::children::RunScope>>,
@@ -996,7 +996,7 @@ fn spawn_worker_task(
     inner: Arc<Inner>,
     task: TaskRecord,
     lease: TaskLease,
-    ownership: std::fs::File,
+    ownership: crate::coordination::FileLock,
     worker_cancel: CancellationToken,
     flags: RunFlags,
     scope: Option<Arc<crate::children::RunScope>>,
