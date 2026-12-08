@@ -79,12 +79,12 @@ struct State {
     pending: Option<PendingMutation>,
 }
 pub(crate) struct ReadLease {
-    _file: std::fs::File,
+    _file: FenceLock,
     pub stamp: FrozenReadStamp,
     can_share: bool,
 }
 pub(crate) struct Mutation {
-    _file: std::fs::File,
+    _file: FenceLock,
     state: State,
 }
 fn digest(bytes: &[u8]) -> String {
@@ -111,12 +111,25 @@ fn open(root: &Dir, name: &str) -> Result<std::fs::File, CapabilityError> {
     }
     Ok(file.into_std())
 }
+/// A held fence lock. A concurrent fork (any thread spawning a process)
+/// duplicates this process's descriptors until its exec, and a flock lives as
+/// long as any duplicate of its open file description. The owner must release
+/// the lock explicitly before closing its descriptor.
+pub(crate) struct FenceLock {
+    file: std::fs::File,
+}
+impl Drop for FenceLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 async fn acquire(
     host: &Host,
     exclusive: bool,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
-) -> Result<std::fs::File, CapabilityError> {
+) -> Result<FenceLock, CapabilityError> {
     let file = open(&host.root, FENCE)?;
     loop {
         crate::check(cancel, deadline)?;
@@ -126,7 +139,7 @@ async fn acquire(
             file.try_lock_shared()
         };
         match result {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(FenceLock { file }),
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
             Err(TryLockError::WouldBlock) => tokio::select! { biased;
                 _ = cancel.cancelled() => return Err(failure("cancelled while waiting for frozen view")),
