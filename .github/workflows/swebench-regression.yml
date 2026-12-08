@@ -1,0 +1,44 @@
+name: SWE-bench regression (manual)
+
+# Manual only. This workflow never calls a model: it validates the fixed
+# five-task set, prints the dry-run plan and, when both files are given,
+# compares a baseline and a candidate result file. Real runs need the owner's
+# explicit authorization and happen outside CI with
+# `scripts/swebench_regress.py run --allow-model-calls --driver ...`.
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline result file in the repository (default is the recorded batches 1-3)
+        required: false
+        default: docs/validation/swe-bench-pro-v2-sol-batches-01-03.json
+      candidate:
+        description: Candidate result file in the repository (empty = plan only)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    name: swe-bench regression / offline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Offline self-tests
+        run: python3 scripts/test_trace_check.py
+
+      - name: Fixed set is current
+        run: python3 scripts/swebench_regress.py select --check
+
+      - name: Dry-run plan
+        run: python3 scripts/swebench_regress.py plan
+
+      - name: Compare baseline and candidate
+        if: ${{ inputs.candidate != '' }}
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: python3 scripts/swebench_regress.py compare "$BASELINE" "$CANDIDATE"

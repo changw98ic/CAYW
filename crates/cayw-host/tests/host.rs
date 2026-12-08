@@ -1964,20 +1964,43 @@ async fn process_without_output_limits_spills_large_output_and_reports_its_path(
     );
 }
 
+/// Opens a Workspace directly, retrying only the known nonmutating busy refusal.
+/// A process-spawning test running concurrently in this binary can briefly
+/// inherit the workspace lock fd between fork and exec (see
+/// `Host::open_workspace`), so a direct open must tolerate that window like the
+/// Host does. Any other error, or a busy lock past the deadline, still fails.
+#[cfg(unix)]
+fn open_workspace_retrying_busy(
+    root: &Path,
+    deadline: std::time::Instant,
+) -> cayw_workspace::Workspace {
+    loop {
+        let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap();
+        match cayw_workspace::Workspace::open_dir_until(
+            dir,
+            cayw_workspace::Limits::default(),
+            CancellationToken::new(),
+            deadline,
+        ) {
+            Ok(workspace) => return workspace,
+            Err(error)
+                if !error.outcome_unknown
+                    && error.message.starts_with("workspace is busy:")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("workspace open failed: {error:?}"),
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn host_settlement_discards_uncommitted_prepared_batches_before_a_write() {
     let root = Workspace::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let dir =
-        cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
-    let workspace = cayw_workspace::Workspace::open_dir_until(
-        dir,
-        cayw_workspace::Limits::default(),
-        CancellationToken::new(),
-        deadline,
-    )
-    .unwrap();
+    let workspace = open_workspace_retrying_busy(root.path(), deadline);
     let prepared = workspace
         .execute_until(
             "fs.prepare_change_batch",
@@ -2011,15 +2034,10 @@ async fn host_settlement_discards_uncommitted_prepared_batches_before_a_write() 
     );
     assert!(!root.path().join("prepared.txt").exists());
 
-    let dir =
-        cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
-    let workspace = cayw_workspace::Workspace::open_dir_until(
-        dir,
-        cayw_workspace::Limits::default(),
-        CancellationToken::new(),
+    let workspace = open_workspace_retrying_busy(
+        root.path(),
         std::time::Instant::now() + Duration::from_secs(30),
-    )
-    .unwrap();
+    );
     let status = workspace
         .execute_until(
             "fs.batch_status",

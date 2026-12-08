@@ -1,0 +1,62 @@
+# cargo-deny configuration. CI runs `cargo deny --locked check`.
+# The license allow-list mirrors ALLOWED_LICENSES in
+# scripts/generate-third-party-notices.py; keep the two in sync.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # zip =2.4.2 is pinned in crates/cayw-workspace. CAYW only opens archives
+    # read-only through ZipArchive::new/by_index after its own raw-record
+    # validation (src/archive.rs); it never calls ZipArchive::extract or
+    # ZipStreamReader and does not enable the `aes-crypto` feature. Every fix
+    # needs zip >= 9, a major upgrade tracked separately from this config.
+    { id = "RUSTSEC-2026-0367", reason = "extract() not used; fix needs zip 9" },
+    { id = "RUSTSEC-2026-0368", reason = "extract() not used; fix needs zip 9" },
+    { id = "RUSTSEC-2026-0369", reason = "extract()/ZipStreamReader not used; fix needs zip 9" },
+    { id = "RUSTSEC-2026-0429", reason = "extract() not used; fix needs zip 9" },
+    { id = "RUSTSEC-2026-0545", reason = "aes-crypto feature not enabled; fix needs zip 9" },
+    { id = "RUSTSEC-2026-0548", reason = "ZipStreamReader not used; fix needs zip 9.0.5" },
+    # Bundled SQLite WAL uninitialized-memory read (local attack vector). The
+    # fix needs libsqlite3-sys >= 0.39, i.e. rusqlite 0.41; rusqlite is pinned
+    # =0.40.1 in eight crates. Upgrade it in its own change, then drop this.
+    { id = "RUSTSEC-2026-0459", reason = "needs rusqlite =0.40.1 -> 0.41 upgrade" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

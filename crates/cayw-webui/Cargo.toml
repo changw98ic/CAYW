@@ -13,7 +13,7 @@ rand_core = { version = "=0.6.4", features = ["getrandom"] }
 rpassword = "=7.5.4"
 tempfile = "3"
 axum = { version = "=0.8.4", default-features = false, features = ["http1", "json", "tokio"] }
-cayw-ipc = { path = "../cayw-ipc" }
+cayw-ipc = { path = "../cayw-ipc", version = "0.1.1" }
 cayw-panel = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true

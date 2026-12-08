@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # `dev` is the default branch; direct pushes to it must run CI too.
+    branches: [dev, main]
   pull_request:
 
 # First ship targets macOS (see AGENTS.md); run the required checks on macOS.
@@ -33,16 +34,21 @@ jobs:
             crates/cayw-pi-compat/npm/package-lock.json
 
       - name: Install editor companion dependencies
-        run: npm ci --prefix crates/cayw-visual-editor/framework --no-fund --no-audit
+        run: npm ci --prefix crates/cayw-visual-editor/framework --no-fund
 
       - name: Install Pi adapter dependencies
-        run: npm ci --prefix crates/cayw-pi-compat/npm --omit=dev --no-fund --no-audit
+        run: npm ci --prefix crates/cayw-pi-compat/npm --omit=dev --no-fund
 
       - name: WebUI regression tests
         run: node --test crates/cayw-webui/tests/*.test.mjs
 
       - name: Product eval scorer tests (offline, no model)
         run: CAYW_EVAL_RUSTC="$(rustup which rustc)" python3 scripts/test_product_eval.py
+
+      - name: Trace check and SWE-bench regression self-tests (offline, no model)
+        run: |
+          python3 scripts/test_trace_check.py
+          python3 scripts/swebench_regress.py select --check
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -90,10 +96,10 @@ jobs:
           c++ --version
 
       - name: Install editor companion dependencies
-        run: npm ci --prefix crates/cayw-visual-editor/framework --no-fund --no-audit
+        run: npm ci --prefix crates/cayw-visual-editor/framework --no-fund
 
       - name: Install Pi adapter dependencies
-        run: npm ci --prefix crates/cayw-pi-compat/npm --omit=dev --no-fund --no-audit
+        run: npm ci --prefix crates/cayw-pi-compat/npm --omit=dev --no-fund
 
       - name: WebUI regression tests
         run: node --test crates/cayw-webui/tests/*.test.mjs
@@ -138,7 +144,7 @@ jobs:
           cache-dependency-path: crates/cayw-pi-compat/npm/package-lock.json
 
       - name: Install Pi adapter dependencies
-        run: npm ci --prefix crates/cayw-pi-compat/npm --omit=dev --no-fund --no-audit
+        run: npm ci --prefix crates/cayw-pi-compat/npm --omit=dev --no-fund
 
       # This is an explicit optional-product combination, not the shipped
       # four-binary bundle (which intentionally enables only plugins).
@@ -230,3 +236,34 @@ jobs:
             ${{ runner.temp }}/cayw-release-evidence
           if-no-files-found: warn
           retention-days: 7
+
+  # Not a required check: a new RustSec advisory can appear on any day and
+  # would otherwise block unrelated merges. Fix or document it promptly.
+  supply-chain:
+    name: supply chain / cargo deny / npm audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: cargo deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked
+
+      # Known open npm advisories (see docs/lessons.md) are reported, not yet
+      # enforced: blocking would fail every run until the Pi adapter's pinned
+      # major version is upgraded. Dependabot security updates track the fixes.
+      - name: npm audit report (production dependencies)
+        run: |
+          status=0
+          for dir in crates/cayw-visual-editor/framework crates/cayw-pi-compat/npm; do
+            echo "::group::npm audit $dir"
+            npm audit --prefix "$dir" --omit=dev || status=1
+            echo "::endgroup::"
+          done
+          if [ "$status" -ne 0 ]; then
+            echo "::warning title=npm audit::open npm advisories; see the log above and docs/lessons.md"
+          fi

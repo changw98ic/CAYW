@@ -14,6 +14,30 @@ CAYW（Code As You Wish）是正在开发的开源、Rust 原生、模块化 Age
 - 不复制 WinWinCode / CodePatchBay 的旧代码；可借鉴分析过的设计，但代码和许可证不自动继承。
 - 最终运行和依赖中不得包含 Codex；普通开源依赖可以使用。
 
+## 代码地图
+
+一行一个 crate，写的是职责，依赖方向以 `docs/architecture.md` 为准，接口细节看各自 `crates/*/README.md`。
+
+- 模型与 Agent：`cayw-ai`（消息、流式 Provider 接口、OpenAI Chat 适配）· `cayw-providers`（OpenAI Responses、Anthropic、Gemini 适配）· `cayw-agent-types`（`AgentEvent`/`ToolResult` 共享合同）· `cayw-agent`（内存态 Agent 循环、工具、队列、事件订阅）。
+- 持久内核：`cayw-core`（SQLite Session、事件游标、执行租约、v4 协议）· `cayw-queue`（Task 身份、优先级/公平准入、资源预留、取消）· `cayw-requests`（Task 级能力申请与宿主评估）· `cayw-cells`（持久 Luau cell，唯一 `execute_code` 入口）。
+- 执行与宿主：`cayw-codemode`（Luau 沙盒编排宿主能力）· `cayw-host`（权限闸门、审计、命名进程 profile、外部能力；`test.run`/`check.run` 在这里）· `cayw-workspace`（有界文件树、多文件变更日志、只读归档；不是权限边界）· `cayw-device`（本机进程与资源准入）· `cayw-data`（纯数据能力）。
+- 宿主接入：`cayw-bridge`（MCP/Skill 来源注册表）· `cayw-sources`（本地 MCP stdio 与 Markdown Skill 来源）· `cayw-plugins`（Native/External plugin、工作流决策与观察）· `cayw-pi-compat`（可选 Pi→CAYW 兼容映射）。
+- 运行时与通信：`cayw-runtime`（集成以上组件的无头 Runtime 与本机 IPC 服务）· `cayw-ipc`（认证 loopback RPC，v2 帧）· `cayw-remote`（可选 Device 出站中继）· `cayw-content`（Device 本地内容库与加密备份）。
+- 界面（Client plugin）：`cayw-tui`（终端界面）· `cayw-webui`（浏览器界面）· `cayw-visual-editor`（可选可视化源码编辑器）· `cayw-panel`（侧栏/底部面板与文件查看器注册）。
+- 观测与反馈：`cayw-trace-debug`（Trace 图与节点重放调试插件）· `cayw-run-inspector`（重试/恢复路径、耗时、会话比较）· `cayw-context`（上下文/token/费用视图）· `cayw-plannotator`（批注反馈绑定 Session 与文件版本）· `cayw-artifacts`（HTML 产物与宿主动作协议）· `cayw-codeintel`（文件/符号版本桥）· `cayw-output-filter`（命令输出过滤与原文双入口）。
+- 外部信息：`cayw-web-access`（`web.search`/`web.fetch`/`web.extract`）· `cayw-vision`（本地像素工具、OCR/视觉问答路由与缓存）。
+- 测试工具：`cayw-verify-tool`（离线 SDK/IPC 故障验证，不是运行依赖）。
+- 仓库脚本：`scripts/validate-*.{py,mjs}` 是验收脚本；`scripts/trace_check.py` 离线检查事件记录（收工前是否跑过测试、未核对的 `outcome_unknown`、连续重复失败）；`scripts/swebench_regress.py` 是固定五题回归集（默认 dry-run）。
+
+## 工作规矩
+
+- 发现 flake 就当 bug 修：复现、找根因、修代码或测试本身，不靠重跑碰运气。
+- 不许删除测试、`#[ignore]` 测试或放宽断言来让 CI 变绿；确需改断言时说明原断言为何错误。
+- Magpie 只用于端到端（E2E）验证，不拿来替代单元或集成测试。
+- 真实模型调用每次都要单独授权；CI 和普通 `cargo test` 不调用模型。
+- 同一处连续失败三次就停下来，整理现象和已尝试的做法交给人，不继续盲试。
+- 已知坑和经验见 `docs/lessons.md`；新坑修完后补一条。
+
 ## 开发命令与内核边界
 
 需要 Rust 1.95+。在仓库根目录执行：
@@ -56,6 +80,7 @@ cargo test -p cayw-ai --test contracts validation_is_strict_and_local_only
 - `docs/development-map.md`：21 个 GitHub Issues 的分阶段路线图（A–E 及后续平台支持）、硬依赖表和 mermaid 依赖图。
 - GitHub Issues（https://github.com/changw98ic/CAYW/issues）：每个任务功能范围、交付和验收的权威来源；平台范围以本文件的首发决定为准。路线图维护依赖、阶段、入口及本地状态，远端 Issue 未同步时须明确说明。
 - `docs/validation/`：各次验收的命令、环境和结果记录。
+- `docs/lessons.md`：从验收记录提炼的已知坑与经验，只写可复用的教训。
 - `AGENTS.md`（本文件）：开发命令、架构与证据规则；不记录 Issue 进度或测试数量。
 
 修改路线图时：
