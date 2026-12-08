@@ -128,13 +128,28 @@ async fn trusted_runtime_limit_adjustment_persists_without_clearing_audit() {
         max_tasks: Some(3),
         ..adjusted.clone()
     };
-    let applied = Runtime::adjust_request_limits(
-        temp.path().join("session.db"),
-        offline.clone(),
-        &HostActor::new("trusted-operator").unwrap(),
-        "raise the operational allowance after review",
-    )
-    .unwrap();
+    // `drop(rt)` releases this handle only. A background submission or
+    // maintenance loop may still hold a temporarily upgraded reference to the
+    // same connection for a moment, and the offline amendment correctly refuses
+    // while any connection is open. Wait for that close, retrying only this
+    // exact nonmutating refusal within a bounded deadline.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let applied = loop {
+        match Runtime::adjust_request_limits(
+            temp.path().join("session.db"),
+            offline.clone(),
+            &HostActor::new("trusted-operator").unwrap(),
+            "raise the operational allowance after review",
+        ) {
+            Err(cayw_runtime::RuntimeError::InvalidInput(message))
+                if message.starts_with("runtime policy cannot change while another runtime")
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            other => break other.unwrap(),
+        }
+    };
     assert_eq!(applied, offline);
     // Reopening with the persisted value succeeds and retains both history rows.
     let reopened = open(&temp, settings(offline.clone()));
