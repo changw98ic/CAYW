@@ -45,6 +45,54 @@ pub struct HeadlessConfig {
     /// private, model-unwritable file; absent configuration means no target.
     #[serde(default)]
     notification_targets: Vec<String>,
+    /// Optional OS sandbox (Anthropic `sandbox-runtime`, `srt`) for profiles.
+    sandbox: Option<SandboxSection>,
+}
+
+/// `sandbox` section. Absent, or without `mode`, means `mode: "auto"`; paths
+/// must be absolute. Write `"mode": "off"` to opt out of the sandbox.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SandboxSection {
+    mode: SandboxModeName,
+    srt_program: Option<PathBuf>,
+    node_program: Option<PathBuf>,
+    allow_write: Vec<PathBuf>,
+    allowed_domains: Vec<String>,
+    deny_read: Vec<PathBuf>,
+    #[serde(default = "default_true")]
+    default_tool_caches: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SandboxModeName {
+    Off,
+    #[default]
+    Auto,
+    Required,
+}
+
+impl From<SandboxSection> for cayw_host::SandboxConfig {
+    fn from(section: SandboxSection) -> Self {
+        Self {
+            mode: match section.mode {
+                SandboxModeName::Off => cayw_host::SandboxMode::Off,
+                SandboxModeName::Auto => cayw_host::SandboxMode::Auto,
+                SandboxModeName::Required => cayw_host::SandboxMode::Required,
+            },
+            srt_program: section.srt_program,
+            node_program: section.node_program,
+            allow_write: section.allow_write,
+            allowed_domains: section.allowed_domains,
+            deny_read: section.deny_read,
+            default_tool_caches: section.default_tool_caches,
+        }
+    }
 }
 
 /// Configuration for the optional Pi extension compatibility host (`cayw-pi-compat`).
@@ -304,6 +352,13 @@ impl HeadlessConfig {
                 )
             })
             .collect();
+        if let Some(section) = self.sandbox {
+            let sandbox = cayw_host::SandboxConfig::from(section);
+            sandbox
+                .validate()
+                .map_err(|_| invalid("has an invalid sandbox section"))?;
+            config.host.sandbox = sandbox;
+        }
         config
             .validate()
             .map_err(|_| invalid("has invalid runtime budgets"))?;

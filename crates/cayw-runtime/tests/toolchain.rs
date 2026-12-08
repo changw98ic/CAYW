@@ -68,13 +68,23 @@ fn open(
         workspace(dir),
         Arc::new(Script(script)),
         Model::new("fixture", "toolchain"),
-        RuntimeConfig {
-            host: HostConfig {
-                profiles,
+        {
+            let mut config = RuntimeConfig {
+                host: HostConfig {
+                    profiles,
+                    ..Default::default()
+                },
+                permissions,
                 ..Default::default()
-            },
-            permissions,
-            ..Default::default()
+            };
+            // `cancelling_a_running_profile_settles_unknown_and_reaps_the_process`
+            // reads the PID the fixture wrote to `leaf.pid` and checks it with
+            // `ps` from the test process. On Linux `srt` puts the sandboxed
+            // command in a new PID namespace, so that PID would be
+            // namespace-local. These tests check toolchain profiles, so they opt
+            // out of the OS sandbox explicitly instead of weakening the check.
+            config.host.sandbox.mode = cayw_host::SandboxMode::Off;
+            config
         },
     )
     .unwrap()

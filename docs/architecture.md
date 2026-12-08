@@ -32,7 +32,7 @@ Core Only 的完整真实模型闭环是 [#6](https://github.com/changw98ic/CAYW
 | `cayw-runtime` / `cayw-ipc` | 公开 Rust 入口、调度与生命周期协调；本地传输；macOS 本地产品的唯一 Client 与工作区路由 | Core Only 继续使用显式 Runtime；本地 TUI、WebUI 和工作区 Runtime 统一经过一台设备上的唯一 Client，不另建工作区连接管理器或 IPC 专用执行器 |
 | `cayw-codemode` / `cayw-cells` | Luau 编排、分段 cell、输出、会话值、执行记录与共享读协调 | 通过宿主能力接口调用 Rust，不自带环境文件/进程/网络权限 |
 | `cayw-host` / `cayw-workspace` / `cayw-data` | 授权、审计和预算后分派文件、检索、数据、Git 与配置好的进程能力 | Workspace/Data 执行器本身不是模型权限边界，不能另作旁路暴露 |
-| `cayw-device` | 进程树归属、交互进程、停止确认、资源记账和准入底座 | 本地执行不依赖远程 Server；进程组不是安全沙箱 |
+| `cayw-device` | 进程树归属、交互进程、停止确认、资源记账和准入底座；可选用 `srt`（sandbox-runtime）包装启动 | 本地执行不依赖远程 Server；进程组不是安全沙箱，OS 沙箱只覆盖显式接入的启动路径（见[安全说明](security-sandbox.md)） |
 | `cayw-requests` | 长尾能力申请、可信评估、精确任务授权与撤销 | 申请本身不执行、不自授权；仍经过原 Host/Device |
 | `cayw-bridge` | 宿主已有 MCP/Skills/搜索能力的目录、来源快照和调用桥接 | 不在 Core 再创建连接或 loader |
 | `cayw-plugins` / `cayw-content` / `cayw-remote` | plugin、Device 内容存放/备份、远程绑定路由 | 各自边界与局部实现分开验收；不成为普通 Chat 的强依赖 |
@@ -270,7 +270,9 @@ Luau 是当前优先方向，已有运行时；Monty 只作可选同契约比较
 
 当前 Host 按配置提供目录：固定文件/数据/Workspace 能力已有实现；Git、构建/测试等仅在宿主配置相应可执行路径或精确 profile 后出现。Workspace 有界文本检索与 Rust 单文件语法大纲不等于完整语义索引。变更批次有恢复日志，不承诺多文件在同一时刻原子可见；完整 Git 写操作等按任务范围继续验收。
 
-受控 `exec_command` / `write_stdin` 与交互会话可以服务项目构建、测试和其他已授权需求，但必须绑定 Host 选择的程序/参数/环境、工作区、Device 进程归属与 `terminal_handoffs` 等生命周期约束。默认禁用的是无约束 Bash/Shell/Node/Python 或任意进程旁路，不是禁止使用正常项目工具链。不能让命令文本或模型字段替代宿主授权。当前支持与限制参见 [Host](../crates/cayw-host/README.md)、[Workspace](../crates/cayw-workspace/README.md)及[交互进程验证](validation/device-interactive-process.md)。
+受控 `exec_command` / `write_stdin` 与交互会话可以服务项目构建、测试和其他已授权需求，但必须绑定 Host 选择的程序/参数/环境、工作区、Device 进程归属与 `terminal_handoffs` 等生命周期约束。默认禁用的是无约束 Bash/Shell/Node/Python 或任意进程旁路，不是禁止使用正常项目工具链。不能让命令文本或模型字段替代宿主授权。
+
+profile 进程（`build/test/check/lint/format.run`）默认使用 `auto` 模式的 OS 沙箱：`HostConfig::sandbox` / 配置文件 `sandbox` 段，直接调用 Anthropic 开源的 `srt`（macOS Seatbelt、Linux bubblewrap）。只允许写工作区、每次启动的私有临时目录、默认放行的工具链缓存目录（Cargo、rustup、npm、pnpm、Yarn、Bun，可用 `default_tool_caches: false` 关闭）和显式配置的 `allow_write` 路径，网络默认关闭、按域名白名单放行。`required` 找不到 `srt` 时拒绝启动；`auto` 找不到时照常运行但在结果与审计中写明 `enforced: false` 和原因；每个 profile 结果都带 `sandbox` 记录。Git、终端交互、plugin、MCP 等其他启动路径尚未接入。终端交互（`terminal_handoffs`）在默认 `auto` 下照常可用，每次 `exec_command` 结果与审计记录 `enforced: false` 和“终端交互不在 OS 沙箱覆盖范围”的原因；只有显式 `required` 才拒绝与 `terminal_handoffs` 同时配置。边界、配置和残余风险见[OS 沙箱安全说明](security-sandbox.md)。当前支持与限制参见 [Host](../crates/cayw-host/README.md)、[Workspace](../crates/cayw-workspace/README.md)及[交互进程验证](validation/device-interactive-process.md)。
 
 ## 权限申请、审批、取消与预算
 
@@ -329,7 +331,7 @@ Session 事件追加记录并与其状态投影一起提交，保存原 lease �
 
 Device 管理执行进程、派生进程和交互会话，归属至少关联 Task、Attempt、Worker、启动身份与进程组。进程正常结束、取消、超时、宿主/Worker 退出均要确认原执行者退出和后代清理，再释放名额；Future Drop 或 PID 消失本身不证明外部效果撤销。
 
-当前有进程/PTY 和资源记账实现，macOS 交互进程验证有单独范围。统一 External plugin 进程清理仍有独立失败，不能将 Device 局部通过外推到所有启动路径。进程组不等同安全沙箱；复杂 CPU/内存/GPU 准入和硬限制尚按 [#18](https://github.com/changw98ic/CAYW/issues/18) 推进。当前不开展 Linux/Windows 适配。例外：为让 Ubuntu CI 实际运行进程清理与恢复测试，Device 的进程身份在 Linux 上以 `/proc/<pid>/stat`（PID + 启动时钟滴答 + 进程组）实现，`cayw-content` 目录同步改为在 Linux 上重新打开 `"."` 后 fsync；这只是 CI 验证范围，不代表 Linux 产品支持，PTY 与 Git 读/工作树写仍只支持 macOS 并在 Linux 上失败关闭。
+当前有进程/PTY 和资源记账实现，macOS 交互进程验证有单独范围。统一 External plugin 进程清理仍有独立失败，不能将 Device 局部通过外推到所有启动路径。进程组不等同安全沙箱；可选 `srt` 沙箱只覆盖 Host profile 进程，范围见[安全说明](security-sandbox.md)；复杂 CPU/内存/GPU 准入和硬限制尚按 [#18](https://github.com/changw98ic/CAYW/issues/18) 推进。当前不开展 Linux/Windows 适配。例外：为让 Ubuntu CI 实际运行进程清理与恢复测试，Device 的进程身份在 Linux 上以 `/proc/<pid>/stat`（PID + 启动时钟滴答 + 进程组）实现，`cayw-content` 目录同步改为在 Linux 上重新打开 `"."` 后 fsync；这只是 CI 验证范围，不代表 Linux 产品支持，PTY 与 Git 读/工作树写仍只支持 macOS 并在 Linux 上失败关闭。
 
 Device 持有会话、工作区与内容的权威事实。可信宿主可在安全停止后启用原先未启用的内容库，也可为同一原目录和 Device 增加配额；旧句柄和并存实例不能按冲突配置继续写入。目录身份、版本冲突和未知效果仍需核对。已有 `cayw-content` 提供本地内容和可选加密备份对象，但不等于远程同步已经验收。存放档位按需实现：本地独立运行先成立，再验证可选同步的密钥持有者、版本/冲突、撤销、读回校验与恢复。Server 不因保存中转对象而成为内容权威；远端失败不阻断本地权威读取。参见 [内容库边界](../crates/cayw-content/README.md)。
 
@@ -345,7 +347,7 @@ Device 持有会话、工作区与内容的权威事实。可信宿主可在安�
 
 plugin 分成两个角色。Client plugin 包括 TUI 和 WebUI，面向唯一 Client 连接；WorkspaceArchitecture plugin 包括 StrongFlow、JEv、Fusion、Observer 和本地 External 架构 plugin，按工作区启用。所有 plugin 进程都由唯一 Client 启动、停止和监管，plugin 不能绕过 Client 直接连接工作区，也不能给工作区创建第二套进程生命周期。
 
-可信 Native plugin 用 Cargo feature 静态链接，升级需重新编译；不承诺热替换 Rust ABI。External plugin 用独立进程、版本化 IPC，Client 限定启动配置、能力、权限、预算和生命周期。plugin manifest、角色、版本/代际与调用关联必须可核对。独立进程并不防止恶意本地代码访问其进程已经拥有的资源，不能把进程隔离当成安全沙箱。卸载只有在原 supervisor 与子进程完成退出核对后才结束。退出确认必须有上限；执行开始后超时、终止失败、等待失败或持久化失败都保留未知状态和精确实例阻断，不能自动拉起同名 plugin 或重放原调用。
+可信 Native plugin 用 Cargo feature 静态链接，升级需重新编译；不承诺热替换 Rust ABI。External plugin 用独立进程、版本化 IPC，Client 限定启动配置、能力、权限、预算和生命周期。plugin manifest、角色、版本/代际与调用关联必须可核对。独立进程并不防止恶意本地代码访问其进程已经拥有的资源，不能把进程隔离当成安全沙箱；External plugin 目前不经过 `srt` OS 沙箱。卸载只有在原 supervisor 与子进程完成退出核对后才结束。退出确认必须有上限；执行开始后超时、终止失败、等待失败或持久化失败都保留未知状态和精确实例阻断，不能自动拉起同名 plugin 或重放原调用。
 
 启动或握手阶段的失败按进程事实分类。进程从未启动，或终止并等待后确认进程已退出，说明这次启动没有交付调用，是已知失败：记录原因后可以显式重试，不再标成 `outcome_unknown`。只有无法确认的外部进程状态保留 `outcome_unknown`，而且只阻断该 plugin 实例，不阻断 Client、工作区或其他 plugin 启动。清理记录缺少进程身份，或来自旧代际且无法自动核对时，用户确认记录中的进程已停止后执行 `cayw plugins clear NAME` 显式丢弃；活进程必须先停止。清除只丢弃陈旧阻断，不改该 plugin 的启用意图。
 
