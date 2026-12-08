@@ -671,3 +671,42 @@ async fn standalone_agent_applies_no_implicit_large_argument_limit() {
     assert!(!tool_result.is_error);
     assert!(!tool_result.outcome_unknown);
 }
+
+#[tokio::test]
+async fn try_steer_after_the_final_decision_is_returned_by_close_steering() {
+    // Barrier: AgentEnd is emitted after the final turn decided to stop, so a
+    // message accepted here can no longer reach history in this run.
+    let provider = Scripted::from(vec![response("done")]);
+    let agent = Agent::new(provider.clone(), model());
+    let control = agent.control();
+    let accepted = Arc::new(Mutex::new(None));
+    let seen = accepted.clone();
+    let hook_control = control.clone();
+    agent.subscribe(move |event, _| {
+        let seen = seen.clone();
+        let control = hook_control.clone();
+        async move {
+            if matches!(event, AgentEvent::AgentEnd { .. }) {
+                *seen.lock().unwrap() = Some(control.try_steer(Message::user("late notice")));
+            }
+            Ok(())
+        }
+    });
+    assert!(
+        !control.try_steer(Message::user("before")),
+        "idle agent refuses"
+    );
+    agent.prompt(Message::user("hello")).await.unwrap();
+    assert_eq!(*accepted.lock().unwrap(), Some(true), "a live run accepts");
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let history = agent.control().snapshot().messages;
+    assert!(!history.iter().any(|m| m.text() == "late notice"));
+    let left = control.close_steering();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].text(), "late notice");
+    assert!(
+        !control.try_steer(Message::user("after")),
+        "closed control refuses"
+    );
+    assert!(control.close_steering().is_empty());
+}

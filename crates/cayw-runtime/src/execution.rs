@@ -867,6 +867,17 @@ impl Runtime {
         &self,
         notice: &crate::WorkSessionNotice,
     ) -> Result<crate::WorkSessionNoticeReply, RuntimeError> {
+        self.deliver_notice(notice, None)
+    }
+
+    /// `report` is set when the notice carries a child task status report; an
+    /// unconsumed steer then goes back to the pending reports instead of the
+    /// pending notices.
+    pub(crate) fn deliver_notice(
+        &self,
+        notice: &crate::WorkSessionNotice,
+        report: Option<&crate::work_router::WorkStatusReport>,
+    ) -> Result<crate::WorkSessionNoticeReply, RuntimeError> {
         if notice.sessions.is_empty() {
             return Err(RuntimeError::InvalidInput(
                 "a session notice needs a session".into(),
@@ -876,7 +887,24 @@ impl Runtime {
             let controls = lock(&self.inner.session_controls);
             for session_id in &notice.sessions {
                 if let Some(control) = controls.get(session_id) {
-                    control.steer(Message::runtime(&notice.text));
+                    // Record before offering, so the run's closer always sees a
+                    // record for a message it may hand back unconsumed.
+                    let id = self
+                        .inner
+                        .next_steered_notice
+                        .fetch_add(1, Ordering::AcqRel);
+                    lock(&self.inner.steered_notices).push(SteeredNotice {
+                        id,
+                        session_id: session_id.clone(),
+                        notice: notice.clone(),
+                        report: report.cloned(),
+                    });
+                    if !control.try_steer(Message::runtime(&notice.text)) {
+                        // The run already closed steering: it is ending and can
+                        // no longer say this notice. Use a task or keep it.
+                        lock(&self.inner.steered_notices).retain(|record| record.id != id);
+                        break;
+                    }
                     return Ok(crate::WorkSessionNoticeReply {
                         delivered: true,
                         steered: true,
@@ -1172,6 +1200,121 @@ async fn report_dispatched_status(
         .await;
 }
 
+/// A notice offered to a live run with `try_steer`.
+pub(crate) struct SteeredNotice {
+    id: u64,
+    session_id: String,
+    notice: crate::WorkSessionNotice,
+    report: Option<crate::work_router::WorkStatusReport>,
+}
+
+/// Closes steering when a run ends. Every notice the run accepted but did not
+/// consume comes back from `close_steering`; it is kept for delivery after the
+/// session is free, so it reaches history exactly once (consumed messages are
+/// already in history and are not delivered again).
+struct SteeringCloser {
+    inner: Arc<Inner>,
+    session: String,
+    control: AgentControl,
+}
+
+impl Drop for SteeringCloser {
+    fn drop(&mut self) {
+        let mut unconsumed = self.control.close_steering();
+        let records: Vec<SteeredNotice> = {
+            let mut steered = lock(&self.inner.steered_notices);
+            let (mine, others) = steered
+                .drain(..)
+                .partition(|record| record.session_id == self.session);
+            *steered = others;
+            mine
+        };
+        for record in records {
+            let Some(index) = unconsumed.iter().position(|message| {
+                matches!(
+                    message,
+                    Message::User {
+                        author: cayw_ai::MessageAuthor::Runtime,
+                        ..
+                    }
+                ) && message.text() == record.notice.text
+            }) else {
+                // Consumed by the run, or refused and delivered by the caller.
+                continue;
+            };
+            unconsumed.remove(index);
+            match record.report {
+                Some(report) => keep_status_report(
+                    &self.inner,
+                    crate::work_router::PendingStatusReport {
+                        owner_session_id: self.session.clone(),
+                        report,
+                    },
+                ),
+                None => keep_session_notice(&self.inner, self.session.clone(), record.notice),
+            }
+        }
+    }
+}
+
+/// Keep a status report until its owner session is free: the owner's
+/// `FlushPending` (after release) or its next turn's prompt takes it.
+pub(crate) fn keep_status_report(inner: &Inner, pending: crate::work_router::PendingStatusReport) {
+    lock(&inner.pending_status_reports).push(pending);
+}
+
+fn keep_session_notice(inner: &Inner, session: String, notice: crate::WorkSessionNotice) {
+    lock(&inner.pending_session_notices).push((session, notice));
+}
+
+fn take_session_notices_for(inner: &Inner, session_id: &str) -> Vec<crate::WorkSessionNotice> {
+    let mut pending = lock(&inner.pending_session_notices);
+    let (mine, others): (Vec<_>, Vec<_>) = pending
+        .drain(..)
+        .partition(|(session, _)| session == session_id);
+    *pending = others;
+    mine.into_iter().map(|(_, notice)| notice).collect()
+}
+
+/// Deliver what is kept for `session`. Reports are taken atomically, so a
+/// concurrent flush or the next turn's prompt never says one twice.
+fn flush_pending(inner: &Arc<Inner>, session: &str) {
+    let reports = if inner.config.main_session {
+        take_status_reports_for(inner, session)
+    } else {
+        Vec::new()
+    };
+    let notices = take_session_notices_for(inner, session);
+    if reports.is_empty() && notices.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        lock(&inner.pending_status_reports).extend(reports);
+        lock(&inner.pending_session_notices).extend(
+            notices
+                .into_iter()
+                .map(|notice| (session.to_owned(), notice)),
+        );
+        return;
+    };
+    let inner = inner.clone();
+    let session = session.to_owned();
+    handle.spawn(async move {
+        tokio::task::yield_now().await;
+        let runtime = Runtime { inner };
+        for pending in reports {
+            let _ = runtime.relay_task_status(pending.report);
+        }
+        for notice in notices {
+            match runtime.deliver_notice(&notice, None) {
+                Ok(reply) if reply.delivered => {}
+                // Still busy (or failed): keep it for the next turn or release.
+                _ => keep_session_notice(&runtime.inner, session.clone(), notice),
+            }
+        }
+    });
+}
+
 /// After the live session is released, deliver status reports that arrived
 /// while it was busy. No Tokio runtime means the reports stay pending.
 struct FlushPending {
@@ -1181,25 +1324,7 @@ struct FlushPending {
 
 impl Drop for FlushPending {
     fn drop(&mut self) {
-        if !self.inner.config.main_session {
-            return;
-        }
-        let pending = take_status_reports_for(&self.inner, &self.session);
-        if pending.is_empty() {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            lock(&self.inner.pending_status_reports).extend(pending);
-            return;
-        };
-        let inner = self.inner.clone();
-        handle.spawn(async move {
-            tokio::task::yield_now().await;
-            let runtime = Runtime { inner };
-            for pending in pending {
-                let _ = runtime.relay_task_status(pending.report);
-            }
-        });
+        flush_pending(&self.inner, &self.session);
     }
 }
 
@@ -1605,6 +1730,13 @@ async fn execute_with_cells(
         .attach_control(&context.lease.session_id, agent.control());
     let _session_control =
         SessionControlGuard::attach(inner, context.lease.session_id.clone(), agent.control());
+    // Declared after the control guard so it drops first, once the Agent run
+    // has returned on every path (including errors and panics).
+    let _steering_closer = SteeringCloser {
+        inner: inner.clone(),
+        session: context.lease.session_id.clone(),
+        control: agent.control(),
+    };
     let mut messages = Runtime {
         inner: inner.clone(),
     }
@@ -1654,6 +1786,18 @@ async fn execute_with_cells(
         let ctx = listener_context.clone();
         let started_tools = started_tools.clone();
         async move {
+            #[cfg(test)]
+            if matches!(event, AgentEvent::AgentEnd { .. }) {
+                let hook = lock(&ctx.inner.agent_end_hook).take();
+                if let Some(hook) = hook {
+                    hook(
+                        &Runtime {
+                            inner: ctx.inner.clone(),
+                        },
+                        &ctx.lease.session_id,
+                    );
+                }
+            }
             // Persist terminal bookkeeping before applying budgets/cancellation.
             let mut persisted = ctx.inner.store.append_agent_event(&ctx.lease, &event);
             if let Err(error) = &persisted
@@ -1817,6 +1961,9 @@ async fn execute_with_cells(
                     &pending.report,
                 )));
             }
+        }
+        for notice in take_session_notices_for(inner, &context.lease.session_id) {
+            prompt.push(Message::runtime(&notice.text));
         }
         let host_notice = inner.queue.get(&context.task.id)?.dispatch_key.is_some();
         let turn = input.message();

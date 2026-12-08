@@ -27,6 +27,8 @@ struct Runtime {
     cancel: Option<CancellationToken>,
     stop_error: Option<String>,
     steering: VecDeque<Message>,
+    /// Set by `close_steering`; `try_steer` refuses until the next run starts.
+    steering_closed: bool,
     follow_up: VecDeque<Message>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
@@ -75,6 +77,27 @@ impl AgentControl {
     }
     pub fn steer(&self, message: Message) {
         lock(&self.shared.runtime).steering.push_back(message);
+    }
+    /// Queue a steering message only while a run is live and its owner has not
+    /// closed steering. It returns false for a refused message, so the caller
+    /// can deliver it another way. An accepted message is either consumed by a
+    /// later turn of this run or returned by `close_steering`; it is never
+    /// silently dropped by the Agent.
+    pub fn try_steer(&self, message: Message) -> bool {
+        let mut state = lock(&self.shared.runtime);
+        if !state.running || state.steering_closed {
+            return false;
+        }
+        state.steering.push_back(message);
+        true
+    }
+    /// Stop accepting `try_steer` and return every steering message the run did
+    /// not consume. Call it after the run returned: from then on each message
+    /// offered through `try_steer` is either in history or in this list.
+    pub fn close_steering(&self) -> Vec<Message> {
+        let mut state = lock(&self.shared.runtime);
+        state.steering_closed = true;
+        state.steering.drain(..).collect()
     }
     pub fn follow_up(&self, message: Message) {
         lock(&self.shared.runtime).follow_up.push_back(message);
@@ -220,6 +243,7 @@ impl Agent {
                     cancel: None,
                     stop_error: None,
                     steering: VecDeque::new(),
+                    steering_closed: false,
                     follow_up: VecDeque::new(),
                     steering_mode: QueueMode::OneAtATime,
                     follow_up_mode: QueueMode::OneAtATime,
@@ -394,6 +418,7 @@ impl Agent {
             }
             let cancel = CancellationToken::new();
             state.running = true;
+            state.steering_closed = false;
             state.error = None;
             state.listener_error = None;
             state.cancel = Some(cancel.clone());
