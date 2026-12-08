@@ -5,12 +5,13 @@
 ## 测试与 CI
 
 - **fork 继承锁文件描述符。** 其他线程启动子进程时，子进程在 exec 前会短暂持有父进程打开的锁文件，导致 `workspace is busy` 或内容库忙（`integrate-f01-f20-macos-20261027.md`）。产品侧由事务守卫主动解锁、Host 对已知的非变更性 busy 拒绝在原截止时间内重试；测试里直接打开 Workspace 也必须同样重试，不能裸 `unwrap()`。`cayw-host` 的 `host_settlement_discards_uncommitted_prepared_batches_before_a_write` 就因此在 Linux 并发下约 1/12 失败。
+- **`drop(rt)` 不等于连接已关闭。** 后台提交/维护循环会临时 upgrade 同一个 Runtime 的引用，丢弃句柄后片刻内离线策略修改仍会被拒（`runtime policy cannot change while another runtime connection is open`）。测试要在截止时间内只重试这一条拒绝；`request_quota` 的 `trusted_runtime_limit_adjustment_persists_without_clearing_audit` 原来并发下约 1/5 失败。
 - **不写固定毫秒断言。** 时序相关的检查用握手或事件顺序，不用 sleep 加阈值（`product-eval/interaction.md`）。
 - **测试套件不能静默跑零个测试。** feature 组合不对时 `cargo test` 会显示 `running 0 tests` 仍然通过；CI 对 crash/持久化恢复套件显式列出 `--test` 和 feature。
 - **检查器本身也会错。** 外部验证脚本曾把调用配错、对预算语义要求错误终态（`issue-8-task-capabilities-macos.md`）。修检查器时保留原失败记录，并说明没有改产品、没有放宽预算。
 - **固定测试模型要报告用量。** 测试 Provider 成功结束却不报告用量，会让下一轮因预算未结算被拒（`integrate-f01-f20-macos-20261027.md`）。
 - **本机 CLI 目录必须是 0700。** `cayw serve` 拒绝权限过宽的 `~/.cayw`（`local CLI directory must be a private directory (0700)`），`cayw-runtime --test ipc` 里起二进制的测试会因此在 ready 行超时。共享开发机上先检查这个目录，或用私有的临时 `HOME` 跑测试。
-- **已知未修的 flake：** `cayw-runtime` 的 `full_chain_serve_ipc_luau_cross_workspace_openai_sse_memory_and_context_maintenance` 在 Linux 上约 1/4 失败：子工作区任务已完成、记忆已写入，但 10 秒内主 session 没有出现 `status-notice:` 任务（dev 原始 lockfile 下同样复现）。疑点是主 session 仍在运行时状态通知走了 steer 分支而不是新建任务，待查清是测试假设还是通知丢失。
+- **已知未修的 flake（实为通知丢失）：** `cayw-runtime` 的 `full_chain_serve_ipc_luau_cross_workspace_openai_sse_memory_and_context_maintenance` 在 Linux 和 macOS CI 上都会偶发失败（dev 原始 lockfile 下同样复现）。加探针确认：失败的每一次都是 `relay_task_status` 走了 steer 分支（主 session 仍在运行），所以不会新建 `status-notice:` 任务。其中一部分 steer 被消费了（主 session 里有这条通知和随后的回答），测试的预期过窄；另一部分 steer 进了正在收尾的运行，主 session 回到 idle，历史里没有这条通知，通知丢失。这是产品缺陷，需要单独修：收尾时没消费的 steer 要转成待投递报告或新任务。
 - **Linux 构建需要 C++ 编译器。** `mlua-sys`（Luau）编译需要 `c++`；只有 `cc` 的环境会在 build script 失败，这是环境问题，不是代码问题。
 
 ## 运行记录与恢复
