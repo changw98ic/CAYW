@@ -14,7 +14,7 @@ fault-injection = ["dep:cayw-ai", "cayw-ai/fault-injection"]
 
 [dependencies]
 cayw-ai = { workspace = true, optional = true }
-cap-std = "3.4.5"
+cap-std = "4.0.3"
 cap-fs-ext = "3.4.5"
 fs2 = "0.4.3"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
