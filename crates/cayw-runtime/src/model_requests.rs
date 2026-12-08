@@ -1296,7 +1296,10 @@ impl Runtime {
 
     /// Keep every execution owner in this budget tree stopped until the decision
     /// commits. Queue records and file locks cover independent Runtime instances.
-    fn stopped_model_budget(&self, budget: &str) -> Result<Vec<std::fs::File>, RuntimeError> {
+    fn stopped_model_budget(
+        &self,
+        budget: &str,
+    ) -> Result<Vec<crate::coordination::FileLock>, RuntimeError> {
         let links = lineage_links(&self.inner.store)?;
         let mut owners = Vec::new();
         for snapshot in self.inner.store.list_sessions()? {

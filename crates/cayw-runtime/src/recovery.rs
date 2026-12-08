@@ -11,7 +11,7 @@ use cayw_core::{
     CapabilityReconciliation, CoreError, CoreEvent, ExecutionOutcome, ExecutionRecord,
     ExecutionState, Reconciliation, SessionSnapshot, SessionState,
 };
-use std::{collections::BTreeMap, fs::File};
+use std::collections::BTreeMap;
 
 pub(crate) struct Facts {
     pub(crate) snapshot: SessionSnapshot,
@@ -328,7 +328,7 @@ impl Facts {
 }
 
 pub(crate) struct Owners {
-    _tasks: Vec<File>,
+    _tasks: Vec<crate::coordination::FileLock>,
     pub(crate) cells: Vec<StoppedScope>,
 }
 pub(crate) struct StoppedResources<'a> {

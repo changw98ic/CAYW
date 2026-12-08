@@ -23,6 +23,20 @@ thread_local! {
     static OPEN_POLICY: RefCell<Option<(PathBuf, Weak<File>)>> = const { RefCell::new(None) };
 }
 
+/// A held lifecycle or task lock. A concurrent fork (any thread spawning a
+/// process) duplicates this process's descriptors until its exec, and a flock
+/// lives as long as any duplicate of its open file description. The owner must
+/// therefore release the lock explicitly before closing its descriptor.
+pub(crate) struct FileLock {
+    file: File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub(crate) struct BackgroundLock {
     file: File,
 }
@@ -84,7 +98,7 @@ impl Coordination {
     }
     /// Held by the owned worker through VM/process shutdown and queue settlement.
     /// Recovery must acquire the same lock before changing that task's records.
-    pub(crate) fn task(&self, task_id: &str) -> Result<File, RuntimeError> {
+    pub(crate) fn task(&self, task_id: &str) -> Result<FileLock, RuntimeError> {
         let id = uuid::Uuid::parse_str(task_id)
             .map_err(|_| RuntimeError::Worker("persistent task ID is invalid".into()))?;
         let mut path = self.path.as_os_str().to_owned();
@@ -97,7 +111,7 @@ impl Coordination {
             .open(PathBuf::from(path))
             .map_err(|e| RuntimeError::Workspace(format!("runtime task lock: {e}")))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(FileLock { file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(RuntimeError::Busy),
             Err(error) => Err(RuntimeError::Workspace(format!(
                 "runtime task lock: {error}"
@@ -131,7 +145,7 @@ impl Coordination {
             Err(error) => Err(error),
         }
     }
-    pub(crate) fn enter(&self) -> Result<File, RuntimeError> {
+    pub(crate) fn enter(&self) -> Result<FileLock, RuntimeError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -141,7 +155,7 @@ impl Coordination {
             .map_err(|e| RuntimeError::Workspace(format!("runtime lifecycle lock: {e}")))?;
         file.lock()
             .map_err(|e| RuntimeError::Workspace(format!("runtime lifecycle lock: {e}")))?;
-        Ok(file)
+        Ok(FileLock { file })
     }
 }
 
