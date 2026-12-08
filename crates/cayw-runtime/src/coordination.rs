@@ -298,7 +298,7 @@ impl Drop for PolicyGuard<'_> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{
@@ -350,6 +350,55 @@ mod tests {
         assert!(
             released.unwrap().is_some(),
             "the child retained a finished owner's lock before exec"
+        );
+    }
+
+    // Same hazard as the background lock: a concurrent fork (any other thread
+    // spawning a process) duplicates this process's open descriptors until its
+    // exec, and a flock lives as long as any duplicate of its open file
+    // description. A finished worker's task lock must be released explicitly.
+    #[test]
+    fn released_task_lock_is_not_retained_by_fork_before_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("sessions.db");
+        File::create(&database).unwrap();
+        let coordination = Coordination::new(&database).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = coordination.task(&id).unwrap();
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let spawn = thread::spawn(move || {
+            let mut command = Command::new("/usr/bin/true");
+            // Only socket I/O on pre-opened descriptors runs after fork. The
+            // handshake holds the child before exec while the parent drops the
+            // owner; no timing or child exit is used to release the lock.
+            unsafe {
+                command.pre_exec(move || {
+                    child.write_all(&[1])?;
+                    child.read_exact(&mut [0])?;
+                    Ok(())
+                });
+            }
+            command.spawn().and_then(|mut child| child.wait())
+        });
+        parent.read_exact(&mut [0]).unwrap();
+        let held = coordination.task(&id).map(drop);
+        drop(owner);
+        let released = coordination.task(&id).map(drop);
+        // Always release and reap the original child before asserting results.
+        let signal = parent.write_all(&[1]);
+        let exit = spawn.join().unwrap();
+        signal.unwrap();
+        assert!(exit.unwrap().success());
+        assert!(
+            matches!(held, Err(RuntimeError::Busy)),
+            "a live owner lost its lock"
+        );
+        assert!(
+            released.is_ok(),
+            "the child retained a finished owner's task lock before exec: {released:?}"
         );
     }
 }
