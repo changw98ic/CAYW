@@ -1,0 +1,25 @@
+.glass-island-child {
+  display: contents;
+}
+
+[data-glass-host] > .absolute {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+}
+
+.btn-primary[data-glass-host] {
+  background-color: var(--rust);
+}
+
+.card[data-glass-ready]::before,
+.doc-card[data-glass-ready]::before {
+  display: none;
+}
+
+@media (max-width: 920px) {
+  .hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
